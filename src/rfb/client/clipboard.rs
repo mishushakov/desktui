@@ -19,7 +19,7 @@
 //! See the `ExtendedClipboard` section of the RFB protocol document (TigerVNC's
 //! `rfbproto.rst`), which is where this extension is specified.
 
-use crate::rfb::{MAX_CUT_TEXT, VncError};
+use crate::rfb::{VncError, limits::MAX_TEXT};
 use std::io::{Read, Write};
 
 /// Format and action bits of the flags word.
@@ -133,7 +133,7 @@ pub enum Message {
 /// Decode the body of an extended message -- the flags word and everything after it.
 ///
 /// The caller has already read the payload and checked its length against
-/// [`MAX_CUT_TEXT`], because a length off the wire is not permission to allocate.
+/// [`MAX_TEXT`], because a length off the wire is not permission to allocate.
 pub fn decode(payload: &[u8]) -> Result<Message, VncError> {
     if payload.len() < 4 {
         return Err(VncError::General(
@@ -205,14 +205,14 @@ fn decode_provide(flags: u32, body: &[u8]) -> Result<Message, VncError> {
     // turn a kilobyte into a gigabyte. Text is the only format we asked for, so the
     // cap that applies to it applies to the whole stream.
     let mut inflated = Vec::new();
-    let limit = (MAX_CUT_TEXT as u64) + 4;
+    let limit = (MAX_TEXT as u64) + 4;
     flate2::read::ZlibDecoder::new(body)
         .take(limit)
         .read_to_end(&mut inflated)
         .map_err(|err| VncError::General(format!("extended clipboard was not zlib: {err}")))?;
-    if inflated.len() as u64 > MAX_CUT_TEXT as u64 {
+    if inflated.len() as u64 > MAX_TEXT as u64 {
         return Err(VncError::General(format!(
-            "extended clipboard inflated past the {MAX_CUT_TEXT}-byte cap"
+            "extended clipboard inflated past the {MAX_TEXT}-byte cap"
         )));
     }
 
@@ -474,7 +474,7 @@ mod tests {
         // A zip bomb is cheap to send and expensive to hold: a megabyte of zeroes
         // compresses to about a kilobyte, and the message length -- which is all the
         // reader checked -- says nothing about the size after inflation.
-        let bomb = vec![0u8; MAX_CUT_TEXT + 4096];
+        let bomb = vec![0u8; MAX_TEXT + 4096];
         let mut deflated = Vec::new();
         {
             let mut encoder =

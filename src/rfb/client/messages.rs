@@ -1,28 +1,24 @@
 use super::clipboard;
-use crate::remote::{Rect, ScreenInfo};
-use crate::rfb::{MAX_CUT_TEXT, MAX_PAYLOAD, PixelFormat, VncError};
+use crate::rfb::{DesktopLayout, PixelFormat, Rect, VncError, limits};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 #[derive(Debug)]
 pub(super) enum ClientMsg {
     SetPixelFormat(PixelFormat),
-
+    /// Encoding numbers in preference order. Numbers rather than
+    /// [`VncEncoding`](crate::rfb::VncEncoding), because the quality and compression
+    /// hints are numbers with no variant behind them and they have to share this one
+    /// message: a second `SetEncodings` replaces the first rather than adding to it.
+    SetEncodings(Vec<i32>),
     FramebufferUpdateRequest(Rect, u8),
     KeyEvent(u32, bool),
     PointerEvent(u16, u16, u8),
     ClientCutText(String),
+    SetDesktopSize(DesktopLayout),
     /// A `ClientCutText` in the extended form: the body from [`clipboard`], sent
     /// under a negative length. Only legal once the server has answered our
     /// `SetEncodings` with a `caps` message.
     ExtendedCutText(Vec<u8>),
-    SetDesktopSize {
-        width: u16,
-        height: u16,
-        screens: Vec<ScreenInfo>,
-    },
-    /// Raw encoding numbers appended to `SetEncodings`, for hints that are a number
-    /// and nothing else: quality and compression levels.
-    SetEncodingsRaw(Vec<i32>),
     EnableContinuousUpdates {
         enable: bool,
         rect: Rect,
@@ -52,58 +48,26 @@ impl ClientMsg {
                 writer.write_all(&payload).await?;
                 Ok(())
             }
-            ClientMsg::SetEncodingsRaw(ids) => {
-                // Same message as SetEncodings, but the caller has already reduced
-                // everything to numbers -- which is all a quality or compression hint
-                // is.
+            ClientMsg::SetEncodings(encodings) => {
+                //  +--------------+--------------+---------------------+
+                // | No. of bytes | Type [Value] | Description         |
+                // +--------------+--------------+---------------------+
+                // | 1            | U8 [2]       | message-type        |
+                // | 1            |              | padding             |
+                // | 2            | U16          | number-of-encodings |
+                // +--------------+--------------+---------------------+
+
+                // This is followed by number-of-encodings repetitions of the following:
+                // +--------------+--------------+---------------+
+                // | No. of bytes | Type [Value] | Description   |
+                // +--------------+--------------+---------------+
+                // | 4            | S32          | encoding-type |
+                // +--------------+--------------+---------------+
                 let mut payload = vec![2, 0];
-                payload.extend_from_slice(&(ids.len() as u16).to_be_bytes());
-                for id in ids {
-                    payload.extend_from_slice(&id.to_be_bytes());
+                payload.extend_from_slice(&(encodings.len() as u16).to_be_bytes());
+                for e in encodings {
+                    payload.write_i32(e).await?;
                 }
-                writer.write_all(&payload).await?;
-                Ok(())
-            }
-            ClientMsg::EnableContinuousUpdates { enable, rect } => {
-                // +--------------+--------------+--------------+
-                // | 1            | U8 [150]     | message-type |
-                // | 1            | U8           | enable-flag  |
-                // | 2            | U16          | x-position   |
-                // | 2            | U16          | y-position   |
-                // | 2            | U16          | width        |
-                // | 2            | U16          | height       |
-                // +--------------+--------------+--------------+
-                let mut payload = vec![150_u8, enable as u8];
-                payload.extend_from_slice(&rect.x.to_be_bytes());
-                payload.extend_from_slice(&rect.y.to_be_bytes());
-                payload.extend_from_slice(&rect.width.to_be_bytes());
-                payload.extend_from_slice(&rect.height.to_be_bytes());
-                writer.write_all(&payload).await?;
-                Ok(())
-            }
-            ClientMsg::Fence {
-                flags,
-                payload: body,
-            } => {
-                // +--------------+--------------+--------------+
-                // | 1            | U8 [248]     | message-type |
-                // | 3            |              | padding      |
-                // | 4            | U32          | flags        |
-                // | 1            | U8           | length       |
-                // | length       | U8 array     | payload      |
-                // +--------------+--------------+--------------+
-                //
-                // The payload is capped at 64 bytes by the spec, and echoing more
-                // than we were sent would be a protocol error of our own making.
-                let body = if body.len() > 64 {
-                    &body[..64]
-                } else {
-                    &body[..]
-                };
-                let mut payload = vec![248_u8, 0, 0, 0];
-                payload.extend_from_slice(&flags.to_be_bytes());
-                payload.push(body.len() as u8);
-                payload.extend_from_slice(body);
                 writer.write_all(&payload).await?;
                 Ok(())
             }
@@ -155,6 +119,26 @@ impl ClientMsg {
                 writer.write_all(&payload).await?;
                 Ok(())
             }
+            ClientMsg::SetDesktopSize(layout) => {
+                layout.validate()?;
+                let mut payload = vec![251, 0];
+                payload.extend_from_slice(&layout.width.to_be_bytes());
+                payload.extend_from_slice(&layout.height.to_be_bytes());
+                payload.extend_from_slice(&[layout.screens.len() as u8, 0]);
+                for screen in layout.screens {
+                    payload.extend_from_slice(&screen.id.to_be_bytes());
+                    payload.extend_from_slice(&screen.x.to_be_bytes());
+                    payload.extend_from_slice(&screen.y.to_be_bytes());
+                    payload.extend_from_slice(&screen.width.to_be_bytes());
+                    payload.extend_from_slice(&screen.height.to_be_bytes());
+                    payload.extend_from_slice(&screen.flags.to_be_bytes());
+                }
+                // Some servers release resize confirmations only with an outstanding
+                // update request. Keep it ordered with the resize and bounded to one pixel.
+                payload.extend_from_slice(&[3, 1, 0, 0, 0, 0, 0, 1, 0, 1]);
+                writer.write_all(&payload).await?;
+                Ok(())
+            }
             ClientMsg::ClientCutText(s) => {
                 //   +--------------+--------------+--------------+
                 //   | No. of bytes | Type [Value] | Description  |
@@ -198,39 +182,46 @@ impl ClientMsg {
                 writer.write_all(&payload).await?;
                 Ok(())
             }
-            ClientMsg::SetDesktopSize {
-                width,
-                height,
-                screens,
+            ClientMsg::EnableContinuousUpdates { enable, rect } => {
+                // +--------------+--------------+--------------+
+                // | 1            | U8 [150]     | message-type |
+                // | 1            | U8           | enable-flag  |
+                // | 2            | U16          | x-position   |
+                // | 2            | U16          | y-position   |
+                // | 2            | U16          | width        |
+                // | 2            | U16          | height       |
+                // +--------------+--------------+--------------+
+                let mut payload = vec![150_u8, enable as u8];
+                payload.extend_from_slice(&rect.x.to_be_bytes());
+                payload.extend_from_slice(&rect.y.to_be_bytes());
+                payload.extend_from_slice(&rect.width.to_be_bytes());
+                payload.extend_from_slice(&rect.height.to_be_bytes());
+                writer.write_all(&payload).await?;
+                Ok(())
+            }
+            ClientMsg::Fence {
+                flags,
+                payload: body,
             } => {
-                // RFB community extension, message type 251:
+                // +--------------+--------------+--------------+
+                // | 1            | U8 [248]     | message-type |
+                // | 3            |              | padding      |
+                // | 4            | U32          | flags        |
+                // | 1            | U8           | length       |
+                // | length       | U8 array     | payload      |
+                // +--------------+--------------+--------------+
                 //
-                //   +--------------------------+----------+--------------------+
-                //   | No. of bytes             | Type     | Description        |
-                //   +--------------------------+----------+--------------------+
-                //   | 1                        | U8 [251] | message-type       |
-                //   | 1                        |          | padding            |
-                //   | 2                        | U16      | width              |
-                //   | 2                        | U16      | height             |
-                //   | 1                        | U8       | number-of-screens  |
-                //   | 1                        |          | padding            |
-                //   | number-of-screens * 16   | SCREEN[] | screens            |
-                //   +--------------------------+----------+--------------------+
-                //
-                // Only legal after an ExtendedDesktopSize rectangle has been
-                // received; the caller is responsible for that, and for carrying
-                // over the screen ids the server gave us.
-                let count = u8::try_from(screens.len()).map_err(|_| {
-                    VncError::General("too many screens in a SetDesktopSize request".into())
-                })?;
-                let mut payload = vec![251_u8, 0];
-                payload.extend_from_slice(&width.to_be_bytes());
-                payload.extend_from_slice(&height.to_be_bytes());
-                payload.push(count);
-                payload.push(0);
-                for screen in &screens {
-                    screen.encode(&mut payload);
-                }
+                // The payload is capped at 64 bytes by the spec, and echoing more
+                // than we were sent would be a protocol error of our own making.
+                let body = if body.len() > 64 {
+                    &body[..64]
+                } else {
+                    &body[..]
+                };
+                let mut payload = vec![248_u8, 0, 0, 0];
+                payload.extend_from_slice(&flags.to_be_bytes());
+                payload.push(body.len() as u8);
+                payload.extend_from_slice(body);
                 writer.write_all(&payload).await?;
                 Ok(())
             }
@@ -238,9 +229,196 @@ impl ClientMsg {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum ServerMsg {
+    FramebufferUpdate(u16),
+    // SetColorMapEntries,
+    Bell,
+    ServerCutText(String),
+    /// A `ServerCutText` in the extended form, marked by a negative length.
+    ExtendedClipboard(clipboard::Message),
+    /// The server has stopped pushing updates. Also its way of saying the extension
+    /// exists, the first time it arrives.
+    EndOfContinuousUpdates,
+    ServerFence {
+        flags: u32,
+        payload: Vec<u8>,
+    },
+}
+
+impl ServerMsg {
+    pub(super) async fn read<S>(reader: &mut S) -> Result<Self, VncError>
+    where
+        S: AsyncRead + Unpin,
+    {
+        let server_msg = reader.read_u8().await?;
+
+        match server_msg {
+            0 => {
+                // FramebufferUpdate
+                //   +--------------+--------------+----------------------+
+                //   | No. of bytes | Type [Value] | Description          |
+                //   +--------------+--------------+----------------------+
+                //   | 1            | U8 [0]       | message-type         |
+                //   | 1            |              | padding              |
+                //   | 2            | U16          | number-of-rectangles |
+                //   +--------------+--------------+----------------------+
+                let _padding = reader.read_u8().await?;
+                let rects = reader.read_u16().await?;
+                Ok(ServerMsg::FramebufferUpdate(rects))
+            }
+            1 => {
+                // SetColorMapEntries
+                // +--------------+--------------+------------------+
+                // | No. of bytes | Type [Value] | Description      |
+                // +--------------+--------------+------------------+
+                // | 1            | U8 [1]       | message-type     |
+                // | 1            |              | padding          |
+                // | 2            | U16          | first-color      |
+                // | 2            | U16          | number-of-colors |
+                // +--------------+--------------+------------------+
+                //
+                // We always ask for a true-colour pixel format, so a colour map
+                // means the server ignored that and nothing that follows can be
+                // interpreted. Drain the message and say so.
+                let mut padding = [0; 1];
+                reader.read_exact(&mut padding).await?;
+                let _first_colour = reader.read_u16().await?;
+                let colours = reader.read_u16().await?;
+                let mut sink = vec![0; usize::from(colours) * 6];
+                reader.read_exact(&mut sink).await?;
+                Err(VncError::General(
+                    "server sent a colour map, but a true-colour format was negotiated".into(),
+                ))
+            }
+            2 => {
+                // Bell
+                //   +--------------+--------------+--------------+
+                //   | No. of bytes | Type [Value] | Description  |
+                //   +--------------+--------------+--------------+
+                //   | 1            | U8 [2]       | message-type |
+                //   +--------------+--------------+--------------+
+                Ok(ServerMsg::Bell)
+            }
+            3 => {
+                // ServerCutText
+                // +--------------+--------------+--------------+
+                // | No. of bytes | Type [Value] | Description  |
+                // +--------------+--------------+--------------+
+                // | 1            | U8 [3]       | message-type |
+                // | 3            |              | padding      |
+                // | 4            | U32          | length       |
+                // | length       | U8 array     | text         |
+                // +--------------+--------------+--------------+
+                let mut padding = [0; 3];
+                reader.read_exact(&mut padding).await?;
+
+                // The length is *signed*: a negative one means the extended
+                // clipboard extension, whose payload is a different shape
+                // entirely, and whose magnitude is the byte count. Read as
+                // unsigned, -8 becomes four billion and the client spends the rest
+                // of the session trying to skip that many bytes.
+                let len = reader.read_i32().await?;
+                if len < 0 {
+                    return read_extended_clipboard(reader, len.unsigned_abs() as usize).await;
+                }
+                let len = len as usize;
+                if len > limits::MAX_COMPRESSED {
+                    // Skipping this would mean reading tens of megabytes to get
+                    // back to a message boundary; refusing says so immediately.
+                    return Err(VncError::General(format!(
+                        "server declared a {len}-byte clipboard payload"
+                    )));
+                }
+                // A length is not permission to allocate, and not a reason to end
+                // the session either: keep what could plausibly be text and read
+                // past the excess so the stream stays usable.
+                let keep = len.min(limits::MAX_TEXT);
+                let mut buffer_str = vec![0; keep];
+                reader.read_exact(&mut buffer_str).await?;
+                discard(reader, len - keep).await?;
+                Ok(Self::ServerCutText(
+                    String::from_utf8_lossy(&buffer_str).to_string(),
+                ))
+            }
+            150 => {
+                // EndOfContinuousUpdates carries nothing but its type.
+                Ok(ServerMsg::EndOfContinuousUpdates)
+            }
+            248 => {
+                // ServerFence: padding, flags, length, payload.
+                let mut padding = [0; 3];
+                reader.read_exact(&mut padding).await?;
+                let flags = reader.read_u32().await?;
+                let len = reader.read_u8().await? as usize;
+                // The spec caps this at 64. A longer one is a broken server, and
+                // reading it anyway keeps the stream aligned.
+                let mut payload = vec![0; len];
+                reader.read_exact(&mut payload).await?;
+                if len > 64 {
+                    payload.truncate(64);
+                }
+                Ok(ServerMsg::ServerFence { flags, payload })
+            }
+            _ => Err(VncError::WrongServerMessage),
+        }
+    }
+}
+
+/// Read and throw away `count` bytes, to stay aligned with the stream.
+async fn discard<S>(reader: &mut S, mut count: usize) -> Result<(), VncError>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut sink = [0u8; 4096];
+    while count > 0 {
+        let n = count.min(sink.len());
+        reader.read_exact(&mut sink[..n]).await?;
+        count -= n;
+    }
+    Ok(())
+}
+
+/// Read the body of an extended `ServerCutText`, whose length arrived negative.
+///
+/// `len` is that length's magnitude: the whole body, flags word included.
+async fn read_extended_clipboard<S>(reader: &mut S, len: usize) -> Result<ServerMsg, VncError>
+where
+    S: AsyncRead + Unpin,
+{
+    if len < 4 {
+        return Err(VncError::General(format!(
+            "server declared a {len}-byte extended clipboard message, which cannot \
+             hold its own flags"
+        )));
+    }
+    if len > limits::MAX_COMPRESSED {
+        // As with the legacy form: skipping this would mean reading tens of megabytes
+        // to find the next message boundary, so refusing is the kinder answer.
+        return Err(VncError::General(format!(
+            "server declared a {len}-byte extended clipboard payload"
+        )));
+    }
+    // Read it whole -- the length is bounded above and the flags cannot be understood
+    // in pieces -- but do not let a length past the cap turn into an allocation.
+    let keep = len.min(limits::MAX_TEXT);
+    let mut body = vec![0; keep];
+    reader.read_exact(&mut body).await?;
+    discard(reader, len - keep).await?;
+    if len > keep {
+        // A clipboard this large is not one a terminal can do anything with, and the
+        // truncated remainder would decode as a corrupt zlib stream. The stream is
+        // aligned again, so the session continues.
+        tracing::warn!("dropping a {len}-byte remote clipboard");
+        return Ok(ServerMsg::ExtendedClipboard(clipboard::Message::Ignored));
+    }
+    Ok(ServerMsg::ExtendedClipboard(clipboard::decode(&body)?))
+}
+
 #[cfg(test)]
 mod client_msg_tests {
     use super::*;
+    use crate::rfb::ScreenLayout;
 
     async fn encode(msg: ClientMsg) -> Vec<u8> {
         let mut out = Vec::new();
@@ -250,12 +428,14 @@ mod client_msg_tests {
 
     #[tokio::test]
     async fn set_desktop_size_matches_the_wire_format() {
-        // RFC community extension, message 251: type, padding, width, height,
-        // screen count, padding, then 16 bytes per screen.
-        let bytes = encode(ClientMsg::SetDesktopSize {
+        // RFB community extension, message 251: type, padding, width, height,
+        // screen count, padding, then 16 bytes per screen. Followed by a one-pixel
+        // incremental update request, because some servers only release the
+        // confirmation against an outstanding request.
+        let bytes = encode(ClientMsg::SetDesktopSize(DesktopLayout {
             width: 1600,
             height: 833,
-            screens: vec![ScreenInfo {
+            screens: vec![ScreenLayout {
                 id: 0x0000_0001,
                 x: 0,
                 y: 0,
@@ -263,7 +443,7 @@ mod client_msg_tests {
                 height: 833,
                 flags: 0,
             }],
-        })
+        }))
         .await;
 
         assert_eq!(
@@ -281,20 +461,20 @@ mod client_msg_tests {
                 0x06, 0x40, // screen width
                 0x03, 0x41, // screen height
                 0x00, 0x00, 0x00, 0x00, // screen flags
+                3, 1, 0, 0, 0, 0, 0, 1, 0, 1, // and the 1x1 incremental request
             ]
         );
-        assert_eq!(bytes.len(), 8 + ScreenInfo::WIRE_LEN);
     }
 
     #[tokio::test]
     async fn set_desktop_size_preserves_screen_ids_and_flags() {
         // The id is how a server tells a moved screen from a new one, and unknown
         // flag bits have to survive the round trip.
-        let bytes = encode(ClientMsg::SetDesktopSize {
+        let bytes = encode(ClientMsg::SetDesktopSize(DesktopLayout {
             width: 800,
             height: 600,
             screens: vec![
-                ScreenInfo {
+                ScreenLayout {
                     id: 0xdead_beef,
                     x: 0,
                     y: 0,
@@ -302,7 +482,7 @@ mod client_msg_tests {
                     height: 600,
                     flags: 0xa5a5_a5a5,
                 },
-                ScreenInfo {
+                ScreenLayout {
                     id: 0x0bad_c0de,
                     x: 400,
                     y: 0,
@@ -311,7 +491,7 @@ mod client_msg_tests {
                     flags: 0,
                 },
             ],
-        })
+        }))
         .await;
 
         assert_eq!(bytes[6], 2, "screen count");
@@ -409,7 +589,7 @@ mod client_msg_tests {
         // Quality and compression are encoding numbers with no rectangle behind them,
         // and they have to share the one SetEncodings message: a second would replace
         // the first rather than adding to it.
-        let bytes = encode(ClientMsg::SetEncodingsRaw(vec![7, 16, -23, -254])).await;
+        let bytes = encode(ClientMsg::SetEncodings(vec![7, 16, -23, -254])).await;
         assert_eq!(bytes[0], 2, "message-type");
         assert_eq!(u16::from_be_bytes([bytes[2], bytes[3]]), 4, "count");
         let ids: Vec<i32> = bytes[4..]
@@ -455,191 +635,6 @@ mod client_msg_tests {
         let bytes = encode(ClientMsg::ClientCutText("\u{2615}".into())).await;
         assert_eq!(bytes, vec![6, 0, 0, 0, 0, 0, 0, 1, b'?']);
     }
-}
-
-#[derive(Debug)]
-pub(super) enum ServerMsg {
-    FramebufferUpdate(u16),
-    // SetColorMapEntries,
-    Bell,
-    ServerCutText(String),
-    /// A `ServerCutText` in the extended form, marked by a negative length.
-    ExtendedClipboard(clipboard::Message),
-    /// The server has stopped pushing updates. Also its way of saying the extension
-    /// exists, the first time it arrives.
-    EndOfContinuousUpdates,
-    ServerFence {
-        flags: u32,
-        payload: Vec<u8>,
-    },
-}
-
-impl ServerMsg {
-    pub(super) async fn read<S>(reader: &mut S) -> Result<Self, VncError>
-    where
-        S: AsyncRead + Unpin,
-    {
-        let server_msg = reader.read_u8().await?;
-
-        match server_msg {
-            0 => {
-                // FramebufferUpdate
-                //   +--------------+--------------+----------------------+
-                //   | No. of bytes | Type [Value] | Description          |
-                //   +--------------+--------------+----------------------+
-                //   | 1            | U8 [0]       | message-type         |
-                //   | 1            |              | padding              |
-                //   | 2            | U16          | number-of-rectangles |
-                //   +--------------+--------------+----------------------+
-                let _padding = reader.read_u8().await?;
-                let rects = reader.read_u16().await?;
-                Ok(ServerMsg::FramebufferUpdate(rects))
-            }
-            1 => {
-                // SetColorMapEntries
-                // +--------------+--------------+------------------+
-                // | No. of bytes | Type [Value] | Description      |
-                // +--------------+--------------+------------------+
-                // | 1            | U8 [1]       | message-type     |
-                // | 1            |              | padding          |
-                // | 2            | U16          | first-color      |
-                // | 2            | U16          | number-of-colors |
-                // +--------------+--------------+------------------+
-                //
-                // We always ask for a true-colour pixel format, so a colour map
-                // means the server ignored that and nothing that follows can be
-                // interpreted. Upstream had `unimplemented!()` here, which let a
-                // server panic the client; drain the message and report instead.
-                let mut padding = [0; 1];
-                reader.read_exact(&mut padding).await?;
-                let _first_colour = reader.read_u16().await?;
-                let colours = reader.read_u16().await?;
-                let mut sink = vec![0; usize::from(colours) * 6];
-                reader.read_exact(&mut sink).await?;
-                Err(VncError::General(
-                    "server sent a colour map, but a true-colour format was negotiated".into(),
-                ))
-            }
-            2 => {
-                // Bell
-                //   +--------------+--------------+--------------+
-                //   | No. of bytes | Type [Value] | Description  |
-                //   +--------------+--------------+--------------+
-                //   | 1            | U8 [2]       | message-type |
-                //   +--------------+--------------+--------------+
-                Ok(ServerMsg::Bell)
-            }
-            3 => {
-                // ServerCutText
-                // +--------------+--------------+--------------+
-                // | No. of bytes | Type [Value] | Description  |
-                // +--------------+--------------+--------------+
-                // | 1            | U8 [3]       | message-type |
-                // | 3            |              | padding      |
-                // | 4            | U32          | length       |
-                // | length       | U8 array     | text         |
-                // +--------------+--------------+--------------+
-                let mut padding = [0; 3];
-                reader.read_exact(&mut padding).await?;
-
-                // The length is *signed*: a negative one means the extended
-                // clipboard extension, whose payload is a different shape
-                // entirely, and whose magnitude is the byte count. Reading it as
-                // unsigned -- which is the obvious mistake, and the one upstream
-                // made -- turns -8 into four billion and then spends the rest of
-                // the session trying to skip that many bytes.
-                let len = reader.read_i32().await?;
-                if len < 0 {
-                    return read_extended_clipboard(reader, len.unsigned_abs() as usize).await;
-                }
-                let len = len as usize;
-                if len > MAX_PAYLOAD {
-                    // Skipping this would mean reading tens of megabytes to get
-                    // back to a message boundary; refusing says so immediately.
-                    return Err(VncError::General(format!(
-                        "server declared a {len}-byte clipboard payload"
-                    )));
-                }
-                // A length is not permission to allocate. Read past the excess so
-                // the stream stays usable, and keep what could plausibly be text.
-                let keep = len.min(MAX_CUT_TEXT);
-                let mut buffer_str = vec![0; keep];
-                reader.read_exact(&mut buffer_str).await?;
-                let mut discard = len - keep;
-                let mut sink = [0u8; 4096];
-                while discard > 0 {
-                    let n = discard.min(sink.len());
-                    reader.read_exact(&mut sink[..n]).await?;
-                    discard -= n;
-                }
-                Ok(Self::ServerCutText(
-                    String::from_utf8_lossy(&buffer_str).to_string(),
-                ))
-            }
-            150 => {
-                // EndOfContinuousUpdates carries nothing but its type.
-                Ok(ServerMsg::EndOfContinuousUpdates)
-            }
-            248 => {
-                // ServerFence: padding, flags, length, payload.
-                let mut padding = [0; 3];
-                reader.read_exact(&mut padding).await?;
-                let flags = reader.read_u32().await?;
-                let len = reader.read_u8().await? as usize;
-                // The spec caps this at 64. A longer one is a broken server, and
-                // reading it anyway keeps the stream aligned.
-                let mut payload = vec![0; len];
-                reader.read_exact(&mut payload).await?;
-                if len > 64 {
-                    payload.truncate(64);
-                }
-                Ok(ServerMsg::ServerFence { flags, payload })
-            }
-            _ => Err(VncError::WrongServerMessage),
-        }
-    }
-}
-
-/// Read the body of an extended `ServerCutText`, whose length arrived negative.
-///
-/// `len` is that length's magnitude: the whole body, flags word included.
-async fn read_extended_clipboard<S>(reader: &mut S, len: usize) -> Result<ServerMsg, VncError>
-where
-    S: AsyncRead + Unpin,
-{
-    if len < 4 {
-        return Err(VncError::General(format!(
-            "server declared a {len}-byte extended clipboard message, which cannot \
-             hold its own flags"
-        )));
-    }
-    if len > MAX_PAYLOAD {
-        // As with the legacy form: skipping this would mean reading tens of megabytes
-        // to find the next message boundary, so refusing is the kinder answer.
-        return Err(VncError::General(format!(
-            "server declared a {len}-byte extended clipboard payload"
-        )));
-    }
-    // Read it whole -- the length is bounded above and the flags cannot be understood
-    // in pieces -- but do not let a length past the cap turn into an allocation.
-    let keep = len.min(MAX_CUT_TEXT);
-    let mut body = vec![0; keep];
-    reader.read_exact(&mut body).await?;
-    let mut discard = len - keep;
-    let mut sink = [0u8; 4096];
-    while discard > 0 {
-        let n = discard.min(sink.len());
-        reader.read_exact(&mut sink[..n]).await?;
-        discard -= n;
-    }
-    if len > keep {
-        // A clipboard this large is not one a terminal can do anything with, and the
-        // truncated remainder would decode as a corrupt zlib stream. The stream is
-        // aligned again, so the session continues.
-        tracing::warn!("dropping a {len}-byte remote clipboard");
-        return Ok(ServerMsg::ExtendedClipboard(clipboard::Message::Ignored));
-    }
-    Ok(ServerMsg::ExtendedClipboard(clipboard::decode(&body)?))
 }
 
 #[cfg(test)]
@@ -780,7 +775,7 @@ mod server_msg_tests {
         // Too large to be a clipboard a terminal can use, and the part we would keep
         // is half a zlib stream. Drop it, but read all of it: the session survives a
         // clipboard it cannot hold.
-        let len = MAX_CUT_TEXT + 32;
+        let len = limits::MAX_TEXT + 32;
         let mut bytes = vec![3, 0, 0, 0];
         bytes.extend_from_slice(&(-(len as i32)).to_be_bytes());
         bytes.extend_from_slice(&vec![0x11; len]);
@@ -797,16 +792,20 @@ mod server_msg_tests {
 
     #[tokio::test]
     async fn an_implausible_cut_text_length_is_refused_before_allocating() {
-        // Past MAX_PAYLOAD there is no way back to a message boundary that does not mean
-        // reading tens of megabytes, so this one gives up on the stream deliberately.
+        // Past the skip limit there is no way back to a message boundary that does not
+        // mean reading tens of megabytes, so this one gives up on the stream
+        // deliberately.
         let mut bytes = vec![3, 0, 0, 0];
-        bytes.extend_from_slice(&((MAX_PAYLOAD + 1) as i32).to_be_bytes());
+        bytes.extend_from_slice(&((limits::MAX_COMPRESSED + 1) as i32).to_be_bytes());
 
         let (msg, _) = read(&bytes).await;
 
         match msg {
             Err(VncError::General(text)) => {
-                assert!(text.contains(&(MAX_PAYLOAD + 1).to_string()), "{text}")
+                assert!(
+                    text.contains(&(limits::MAX_COMPRESSED + 1).to_string()),
+                    "{text}"
+                )
             }
             other => panic!("{other:?}"),
         }
@@ -814,11 +813,11 @@ mod server_msg_tests {
 
     #[tokio::test]
     async fn cut_text_past_the_text_cap_is_clipped_but_still_consumed() {
-        // Between MAX_CUT_TEXT and MAX_PAYLOAD the payload is too big to be clipboard
-        // text but small enough to skip, so the excess is read past rather than
-        // allocated -- and the next message has to still line up afterwards.
+        // Between the text cap and the skip limit the payload is too big to be
+        // clipboard text but small enough to skip, so the excess is read past rather
+        // than allocated -- and the next message has to still line up afterwards.
         let extra = 100;
-        let len = MAX_CUT_TEXT + extra;
+        let len = limits::MAX_TEXT + extra;
         let mut bytes = vec![3, 0, 0, 0];
         bytes.extend_from_slice(&(len as i32).to_be_bytes());
         bytes.extend(std::iter::repeat_n(b'x', len));
@@ -828,7 +827,7 @@ mod server_msg_tests {
 
         match msg {
             Ok(ServerMsg::ServerCutText(text)) => {
-                assert_eq!(text.len(), MAX_CUT_TEXT, "should keep exactly the cap");
+                assert_eq!(text.len(), limits::MAX_TEXT, "should keep exactly the cap");
             }
             other => panic!("{other:?}"),
         }
@@ -842,9 +841,9 @@ mod server_msg_tests {
     #[tokio::test]
     async fn a_colour_map_is_drained_before_it_is_refused() {
         // We always ask for true colour, so a colour map means the server ignored that
-        // and nothing after it can be interpreted. Upstream had `unimplemented!()` here.
-        // The message is still drained, because the error is reported to the user rather
-        // than ending the session outright.
+        // and nothing after it can be interpreted. The message is still drained,
+        // because the error is reported to the user rather than ending the session
+        // outright.
         let colours = 3u16;
         let mut bytes = vec![1, 0];
         bytes.extend_from_slice(&0u16.to_be_bytes());

@@ -5,6 +5,10 @@
 //! dance. The session is left with the two facts it acts on -- whether frames arrive
 //! unasked, and whether a round trip can be measured -- which arrive as
 //! [`Update::Pushing`] and [`Update::LatencyAvailable`].
+//!
+//! The protocol layer has types of its own for geometry and input, kept as upstream
+//! `vnc-rs` has them so that copy stays easy to sync. The conversions at the bottom
+//! of this file are the whole of the seam between them and the session's.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -13,9 +17,13 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use tokio::net::TcpStream;
 
-use super::{Connect, ConnectError, Input, Rect, ResizeStatus, Update};
+use super::{
+    Connect, ConnectError, Input, Key, Pointer, Rect, ResizeStatus, Screen, ScreenInfo,
+    ScreenLayout, Update,
+};
 use crate::rfb::{
-    ClipboardCaps, PixelFormat, VncClient, VncConnector, VncEncoding, VncError, VncEvent, X11Event,
+    self, ClipboardCaps, DesktopReason, DesktopStatus, DesktopUpdate, PixelFormat, VncClient,
+    VncConnector, VncEncoding, VncError, VncEvent, X11Event,
 };
 
 /// How long to wait for the TCP connection.
@@ -77,7 +85,7 @@ impl Connect for Vnc {
                 // Seeded from ServerInit rather than left at zero: the server may
                 // answer SetEncodings before it sends a single rectangle, and
                 // continuous updates enabled for a 0x0 rectangle is a black screen.
-                let size = client.resolution().await;
+                let size = client.resolution();
                 Ok(VncBackend::new(client, size, self.opts))
             }
             Err(VncError::NoPassword) => Err(ConnectError::NeedsPassword),
@@ -253,23 +261,24 @@ impl State {
     /// hearing about it.
     fn translate(&mut self, event: VncEvent) -> Option<Update> {
         match event {
-            VncEvent::RawImage(rect, data) => Some(Update::Bgra(rect, data)),
-            VncEvent::JpegImage(rect, data) => Some(Update::Jpeg(rect, data)),
+            VncEvent::RawImage(rect, data) => Some(Update::Bgra(rect.into(), data)),
+            VncEvent::JpegImage(rect, data) => Some(Update::Jpeg(rect.into(), data)),
             VncEvent::Copy(dst, src) => Some(Update::Copy {
-                dst,
+                dst: dst.into(),
                 from: (src.x, src.y),
             }),
             VncEvent::SetResolution(screen) => {
                 self.adopt_size((screen.width, screen.height));
-                Some(Update::Resolution(screen))
+                Some(Update::Resolution(screen.into()))
             }
-            VncEvent::DesktopLayout(layout) => {
-                // A refused reply leaves the dimensions undefined, so only adopt a
-                // size the server actually stands behind.
-                if !layout.is_reply_to_us() || layout.status == ResizeStatus::Success {
-                    self.adopt_size((layout.screen.width, layout.screen.height));
+            VncEvent::DesktopUpdate(update) => {
+                // A refused reply leaves the dimensions undefined, and the protocol
+                // layer passes on no layout for one; only a size the server actually
+                // stands behind is adopted.
+                if let Some(layout) = &update.layout {
+                    self.adopt_size((layout.width, layout.height));
                 }
-                Some(Update::Layout(layout))
+                Some(Update::Layout(update.into()))
             }
             VncEvent::FramebufferUpdateEnd => Some(Update::FrameEnd),
             VncEvent::SetCursor(rect, pixels) => Some(Update::Cursor {
@@ -345,14 +354,13 @@ impl State {
                 // makes a latency probe possible.
                 let first = !std::mem::replace(&mut self.fence_seen, true);
 
-                if flags & crate::rfb::fence::REQUEST != 0 {
+                if flags & rfb::fence::REQUEST != 0 {
                     // A fence with the request bit set has to come back with that bit
                     // cleared, along with any flag we do not understand. Ours arrive
                     // in order and are handled one at a time, which is what
                     // BlockBefore and BlockAfter ask for, so echoing is all there is
                     // to do.
-                    let echo =
-                        flags & (crate::rfb::fence::BLOCK_BEFORE | crate::rfb::fence::BLOCK_AFTER);
+                    let echo = flags & (rfb::fence::BLOCK_BEFORE | rfb::fence::BLOCK_AFTER);
                     self.outbox.push_back(X11Event::Fence {
                         flags: echo,
                         payload,
@@ -434,7 +442,7 @@ impl State {
         let (width, height) = self.size;
         self.outbox.push_back(X11Event::EnableContinuousUpdates {
             enable: true,
-            rect: Rect {
+            rect: rfb::Rect {
                 x: 0,
                 y: 0,
                 width,
@@ -470,23 +478,23 @@ impl super::Backend for VncBackend {
         let event = match input {
             Input::Refresh { incremental: true } => X11Event::Refresh,
             Input::Refresh { incremental: false } => X11Event::FullRefresh,
-            Input::Key(key) => X11Event::KeyEvent(key),
-            Input::Pointer(pointer) => X11Event::PointerEvent(pointer),
+            Input::Key(key) => X11Event::KeyEvent(key.into()),
+            Input::Pointer(pointer) => X11Event::PointerEvent(pointer.into()),
             Input::Clipboard(text) => self.state.lock().unwrap().paste(text),
             // No block flags: the server can answer immediately, which is the point.
             Input::ProbeLatency => X11Event::Fence {
-                flags: crate::rfb::fence::REQUEST,
+                flags: rfb::fence::REQUEST,
                 payload: RTT_PROBE_MARKER.to_vec(),
             },
             Input::Resize {
                 width,
                 height,
                 screens,
-            } => X11Event::SetDesktopSize {
+            } => X11Event::SetDesktopSize(rfb::DesktopLayout {
                 width,
                 height,
-                screens,
-            },
+                screens: screens.into_iter().map(Into::into).collect(),
+            }),
         };
         self.client
             .input(event)
@@ -495,22 +503,130 @@ impl super::Backend for VncBackend {
     }
 
     async fn resolution(&self) -> (u16, u16) {
-        self.client.resolution().await
+        self.client.resolution()
     }
 
     async fn name(&self) -> String {
-        self.client.name().await
+        self.client.server_name().to_string()
     }
 
     async fn close(&self) {
-        self.client.close().await;
+        let _ = self.client.close().await;
+    }
+}
+
+// ---------------------------------------------------------------- conversions
+//
+// The protocol layer's types are upstream's; the session's are its own. Same fields,
+// different names, and this is the one place they meet.
+
+impl From<rfb::Rect> for Rect {
+    fn from(rect: rfb::Rect) -> Self {
+        Self {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+        }
+    }
+}
+
+impl From<rfb::Screen> for Screen {
+    fn from(screen: rfb::Screen) -> Self {
+        Self {
+            width: screen.width,
+            height: screen.height,
+        }
+    }
+}
+
+impl From<Key> for rfb::ClientKeyEvent {
+    fn from(key: Key) -> Self {
+        Self {
+            keycode: key.keysym,
+            down: key.down,
+        }
+    }
+}
+
+impl From<Pointer> for rfb::ClientMouseEvent {
+    fn from(pointer: Pointer) -> Self {
+        Self {
+            position_x: pointer.x,
+            position_y: pointer.y,
+            bottons: pointer.buttons,
+        }
+    }
+}
+
+impl From<rfb::ScreenLayout> for ScreenInfo {
+    fn from(screen: rfb::ScreenLayout) -> Self {
+        Self {
+            id: screen.id,
+            x: screen.x,
+            y: screen.y,
+            width: screen.width,
+            height: screen.height,
+            flags: screen.flags,
+        }
+    }
+}
+
+impl From<ScreenInfo> for rfb::ScreenLayout {
+    fn from(screen: ScreenInfo) -> Self {
+        Self {
+            id: screen.id,
+            x: screen.x,
+            y: screen.y,
+            width: screen.width,
+            height: screen.height,
+            flags: screen.flags,
+        }
+    }
+}
+
+impl From<DesktopStatus> for ResizeStatus {
+    fn from(status: DesktopStatus) -> Self {
+        match status {
+            DesktopStatus::Success => ResizeStatus::Success,
+            DesktopStatus::Prohibited => ResizeStatus::Prohibited,
+            DesktopStatus::OutOfResources => ResizeStatus::OutOfResources,
+            DesktopStatus::InvalidLayout => ResizeStatus::InvalidLayout,
+            DesktopStatus::Forwarded => ResizeStatus::Forwarded,
+            DesktopStatus::Unknown(code) => ResizeStatus::Unknown(code),
+        }
+    }
+}
+
+impl From<DesktopUpdate> for ScreenLayout {
+    fn from(update: DesktopUpdate) -> Self {
+        let reason = match update.reason {
+            DesktopReason::Server => 0,
+            DesktopReason::ThisClient => 1,
+            DesktopReason::OtherClient => 2,
+            DesktopReason::Unknown(code) => code,
+        };
+        // A refused or forwarded reply carries no geometry: the spec leaves those
+        // fields undefined, and the protocol layer does not pass them on.
+        let (screen, screens) = match update.layout {
+            Some(layout) => (
+                (layout.width, layout.height).into(),
+                layout.screens.into_iter().map(Into::into).collect(),
+            ),
+            None => ((0, 0).into(), Vec::new()),
+        };
+        Self {
+            screen,
+            screens,
+            reason,
+            status: update.status.into(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::{Screen, ScreenLayout};
 
     /// Every test here drives the state machine, which is the whole of the
     /// translation and needs no socket behind it.
@@ -534,9 +650,7 @@ mod tests {
     fn a_server_fence_is_echoed_without_the_request_bit() {
         let mut state = state();
         let update = state.translate(request(
-            crate::rfb::fence::REQUEST
-                | crate::rfb::fence::BLOCK_BEFORE
-                | crate::rfb::fence::SYNC_NEXT,
+            rfb::fence::REQUEST | rfb::fence::BLOCK_BEFORE | rfb::fence::SYNC_NEXT,
             b"server's own",
         ));
         // The session hears that latency can be measured, not about the fence.
@@ -546,7 +660,7 @@ mod tests {
             X11Event::Fence { flags, payload } => {
                 // Request cleared, BlockBefore kept, SyncNext dropped: we do not
                 // implement it and must not claim to.
-                assert_eq!(flags, crate::rfb::fence::BLOCK_BEFORE);
+                assert_eq!(flags, rfb::fence::BLOCK_BEFORE);
                 assert_eq!(payload, b"server's own");
             }
             other => panic!("expected a fence, got {other:?}"),
@@ -557,14 +671,10 @@ mod tests {
     fn only_the_first_fence_announces_the_capability() {
         let mut state = state();
         assert!(matches!(
-            state.translate(request(crate::rfb::fence::REQUEST, b"")),
+            state.translate(request(rfb::fence::REQUEST, b"")),
             Some(Update::LatencyAvailable)
         ));
-        assert!(
-            state
-                .translate(request(crate::rfb::fence::REQUEST, b""))
-                .is_none()
-        );
+        assert!(state.translate(request(rfb::fence::REQUEST, b"")).is_none());
         // Both were still echoed.
         assert_eq!(state.outbox.len(), 2);
     }
@@ -573,7 +683,7 @@ mod tests {
     fn our_own_probe_coming_back_is_a_measurement() {
         let mut state = state();
         // The server proves fences work first, the way a real one does.
-        state.translate(request(crate::rfb::fence::REQUEST, b""));
+        state.translate(request(rfb::fence::REQUEST, b""));
         state.outbox.clear();
 
         let update = state.translate(request(0, RTT_PROBE_MARKER));
@@ -608,10 +718,7 @@ mod tests {
         state.translate(VncEvent::EndOfContinuousUpdates);
         state.outbox.clear();
 
-        state.translate(VncEvent::SetResolution(Screen {
-            width: 1600,
-            height: 900,
-        }));
+        state.translate(VncEvent::SetResolution((1600, 900).into()));
         match state.outbox.pop_front().unwrap() {
             X11Event::EnableContinuousUpdates { rect, .. } => {
                 assert_eq!((rect.width, rect.height), (1600, 900));
@@ -663,10 +770,7 @@ mod tests {
     #[test]
     fn a_resize_says_nothing_when_updates_were_never_being_pushed() {
         let mut state = state();
-        state.translate(VncEvent::SetResolution(Screen {
-            width: 1600,
-            height: 900,
-        }));
+        state.translate(VncEvent::SetResolution((1600, 900).into()));
         assert!(state.outbox.is_empty());
     }
 
@@ -678,15 +782,84 @@ mod tests {
         state.outbox.clear();
 
         // The spec leaves the dimensions of a refusal undefined, so adopting them
-        // would re-arm pushing for a rectangle that does not exist.
-        state.translate(VncEvent::DesktopLayout(ScreenLayout {
-            screen: (4096, 4096).into(),
-            screens: vec![],
-            reason: 1,
-            status: ResizeStatus::Prohibited,
+        // would re-arm pushing for a rectangle that does not exist. The protocol
+        // layer passes no layout for one.
+        state.translate(VncEvent::DesktopUpdate(DesktopUpdate {
+            reason: DesktopReason::ThisClient,
+            status: DesktopStatus::Prohibited,
+            layout: None,
         }));
         assert_eq!(state.size, (800, 600));
         assert!(state.outbox.is_empty());
+
+        // An accepted one moves it, and re-arms pushing for the new size.
+        state.translate(VncEvent::DesktopUpdate(DesktopUpdate {
+            reason: DesktopReason::ThisClient,
+            status: DesktopStatus::Success,
+            layout: Some(rfb::DesktopLayout {
+                width: 1600,
+                height: 900,
+                screens: vec![],
+            }),
+        }));
+        assert_eq!(state.size, (1600, 900));
+        assert!(matches!(
+            state.outbox.pop_front(),
+            Some(X11Event::EnableContinuousUpdates { rect, .. })
+                if (rect.width, rect.height) == (1600, 900)
+        ));
+    }
+
+    #[test]
+    fn a_layout_crosses_the_seam_with_its_reason_status_and_screens() {
+        let update = DesktopUpdate {
+            reason: DesktopReason::OtherClient,
+            status: DesktopStatus::Success,
+            layout: Some(rfb::DesktopLayout {
+                width: 800,
+                height: 600,
+                screens: vec![rfb::ScreenLayout {
+                    id: 42,
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                    flags: 7,
+                }],
+            }),
+        };
+        let layout: ScreenLayout = update.into();
+        assert_eq!(layout.reason, 2);
+        assert!(!layout.is_reply_to_us());
+        assert_eq!(layout.status, ResizeStatus::Success);
+        assert_eq!((layout.screen.width, layout.screen.height), (800, 600));
+        assert_eq!(
+            layout.screens,
+            vec![ScreenInfo {
+                id: 42,
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                flags: 7,
+            }]
+        );
+
+        // A refusal carries its reason and status, and nothing else.
+        let refused: ScreenLayout = DesktopUpdate {
+            reason: DesktopReason::ThisClient,
+            status: DesktopStatus::OutOfResources,
+            layout: None,
+        }
+        .into();
+        assert!(refused.is_reply_to_us());
+        assert_eq!(refused.status, ResizeStatus::OutOfResources);
+        assert!(refused.screens.is_empty());
+
+        // And the ids and flags go back the way they came, which is what lets a
+        // server tell a moved screen from a new one.
+        let back: rfb::ScreenLayout = layout.screens[0].into();
+        assert_eq!((back.id, back.flags), (42, 7));
     }
 
     fn caps_taking(limit: u32) -> ClipboardCaps {
@@ -837,7 +1010,7 @@ mod tests {
     fn a_cursor_rectangle_becomes_a_size_and_a_hotspot() {
         let mut state = state();
         let update = state.translate(VncEvent::SetCursor(
-            Rect {
+            rfb::Rect {
                 x: 3,
                 y: 4,
                 width: 16,

@@ -1,62 +1,43 @@
 //! RFB (VNC) client protocol.
 //!
-//! Vendored from `vnc-rs` 0.5.3 (MIT OR Apache-2.0, see `LICENSE-MIT` and
-//! `LICENSE-APACHE` in this directory), because this client needs three things
-//! the published crate does not offer, and one of them is the headline feature:
+//! Vendored from [`vnc-rs`](https://github.com/HsuJv/vnc-rs) at commit `74c3887`
+//! (the code behind the 0.6.1 release, November 2026; MIT OR Apache-2.0, see
+//! `LICENSE-MIT` and `LICENSE-APACHE` in this directory) rather than used as a
+//! dependency. The first vendoring was of 0.5.3 and fixed nine remotely reachable
+//! panics, allocations and unsound casts along the way; upstream has since fixed
+//! every one of them in its own way, and this copy follows upstream's code for all
+//! of them. [`README.md`](README.md) lists what is still local, and why.
 //!
-//! 1. **`SetDesktopSize` and the `ExtendedDesktopSize` pseudo-encoding.** Asking
-//!    the server to make its desktop exactly the size of the terminal's pixel
-//!    area is what makes a pixel-exact view possible without resampling.
-//! 2. **A signal that a framebuffer update finished.** Without it a client can
-//!    only fire update requests on a timer and hope; with it there is never more
-//!    than one request in flight.
-//! 3. **A screen size that tracks resizes.** Upstream caches the size from
-//!    `ServerInit` and never updates it, so every refresh after a resize asks
-//!    for the wrong rectangle.
+//! What stays local falls in three groups:
 //!
-//! While vendoring, the following were fixed. Each was reachable from the
-//! network, which is to say from a server that is hostile or merely buggy:
-//!
-//! * Palette indices were used unchecked in the Tight and ZRLE decoders. An
-//!   index past the end of the palette panicked the process.
-//! * Three `unreachable!()`s and one `unimplemented!()` sat on paths chosen by
-//!   values off the wire (an unexpected pixel format, a colour-map message).
-//! * The cursor decoder indexed four bytes per pixel regardless of the
-//!   negotiated depth.
-//! * ZRLE trusted a 32-bit length as an allocation size, as did `ServerCutText`:
-//!   four gigabytes on request.
-//! * `uninit_vec` handed out `Vec<u8>` whose contents were uninitialised memory.
-//! * A decoder that failed mid-rectangle left its zlib stream taken out of its
-//!   slot, so the next rectangle unwrapped a `None`. Tight was fixed where it takes
-//!   the stream. ZRLE needed its tile loop moved out of line as well: every `?` in
-//!   the loop returned past the restore at the end of `decode`, so one malformed
-//!   rectangle left the decoder with no stream and every later one in the session
-//!   failed. A palette index off the end or an undefined subencoding is a single
-//!   byte the server picks, so that was reachable from the network too.
-//! * Two `std::mem::transmute` calls turned arbitrary integers into enums.
-//!
-//! The TRLE decoder was dropped rather than fixed: it read a 32-bit length
-//! prefix that TRLE does not have (RFC 6143 section 7.7.5), so it desynchronised
-//! the stream on first use. Upstream's own README notes TRLE was never verified
-//! against a server. Tight and ZRLE cover everything real servers negotiate.
+//! * **Extensions upstream does not have.** `ContinuousUpdates` and `Fence`, the
+//!   QEMU LED state, the `ExtendedClipboard` (UTF-8 clipboard), the quality and
+//!   compression hints, and a [`VncEvent::FramebufferUpdateEnd`] so a client can
+//!   keep exactly one update request in flight.
+//! * **Fixes not yet upstream.** Cut text goes out as Latin-1, a Tight or ZRLE
+//!   rectangle that fails mid-way hands its zlib stream back, an oversized
+//!   clipboard is clipped and skipped past rather than ending the session, and the
+//!   size limits admit a 5K or 6K display.
+//! * **Deliberate differences.** The connection decodes straight from the socket
+//!   instead of through upstream's chunk channel, which exists so the same code
+//!   runs on wasm and costs a copy of every byte. Resizing is fire-and-forget
+//!   through [`X11Event::SetDesktopSize`] rather than upstream's blocking
+//!   `resize_desktop`, because the session owns that policy. The TRLE decoder and
+//!   Apple Remote Desktop authentication are left out: the first is broken
+//!   upstream and a fix is pending there, the second needs four more crates and a
+//!   username this client has no way to ask for.
 
-mod client;
+pub mod client;
 mod codec;
-mod config;
-mod error;
-mod event;
+pub mod config;
+mod desktop;
+pub mod error;
+pub mod event;
+mod limits;
 
 pub use client::clipboard::Caps as ClipboardCaps;
 pub use client::{VncClient, VncConnector};
 pub use config::{PixelFormat, VncEncoding, VncVersion, hint};
+pub use desktop::{DesktopLayout, DesktopReason, DesktopStatus, DesktopUpdate, ScreenLayout};
 pub use error::VncError;
-pub use event::{VncEvent, X11Event, fence};
-
-/// Largest allocation we will make on a server's word alone.
-///
-/// Well above any legitimate compressed rectangle or clipboard payload, and far
-/// below the point where a hostile server can exhaust memory.
-pub(crate) const MAX_PAYLOAD: usize = 64 << 20;
-
-/// Clipboard transfers are capped much lower: this is text.
-pub(crate) const MAX_CUT_TEXT: usize = 1 << 20;
+pub use event::{ClientKeyEvent, ClientMouseEvent, Rect, Screen, VncEvent, X11Event, fence};

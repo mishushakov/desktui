@@ -18,29 +18,26 @@ pub(super) enum SecurityType {
     GtkVncSasl = 20,
     Md5Hash = 21,
     ColinDeanXvp = 22,
+    AppleArd = 30,
 }
 
 impl TryFrom<u8> for SecurityType {
     type Error = VncError;
-    /// An explicit match, not a transmute.
-    ///
-    /// Upstream reinterpreted the byte as this enum after checking it against a
-    /// list, which is correct only as long as the list and the discriminants stay
-    /// in step -- and undefined behaviour the moment they do not.
     fn try_from(num: u8) -> Result<Self, Self::Error> {
         match num {
-            0 => Ok(SecurityType::Invalid),
-            1 => Ok(SecurityType::None),
-            2 => Ok(SecurityType::VncAuth),
-            5 => Ok(SecurityType::RA2),
-            6 => Ok(SecurityType::RA2ne),
-            16 => Ok(SecurityType::Tight),
-            17 => Ok(SecurityType::Ultra),
-            18 => Ok(SecurityType::Tls),
-            19 => Ok(SecurityType::VeNCrypt),
-            20 => Ok(SecurityType::GtkVncSasl),
-            21 => Ok(SecurityType::Md5Hash),
-            22 => Ok(SecurityType::ColinDeanXvp),
+            0 => Ok(Self::Invalid),
+            1 => Ok(Self::None),
+            2 => Ok(Self::VncAuth),
+            5 => Ok(Self::RA2),
+            6 => Ok(Self::RA2ne),
+            16 => Ok(Self::Tight),
+            17 => Ok(Self::Ultra),
+            18 => Ok(Self::Tls),
+            19 => Ok(Self::VeNCrypt),
+            20 => Ok(Self::GtkVncSasl),
+            21 => Ok(Self::Md5Hash),
+            22 => Ok(Self::ColinDeanXvp),
+            30 => Ok(Self::AppleArd),
             invalid => Err(VncError::InvalidSecurityType(invalid)),
         }
     }
@@ -60,11 +57,13 @@ impl SecurityType {
         match version {
             VncVersion::RFB33 => {
                 let security_type = reader.read_u32().await?;
+                if security_type > 2 {
+                    return Err(VncError::ConnectError);
+                }
                 let security_type = (security_type as u8).try_into()?;
                 if let SecurityType::Invalid = security_type {
-                    let _ = reader.read_u32().await?;
-                    let mut err_msg = String::new();
-                    reader.read_to_string(&mut err_msg).await?;
+                    let err_msg =
+                        crate::rfb::limits::string(reader, crate::rfb::limits::MAX_NAME).await?;
                     return Err(VncError::General(err_msg));
                 }
                 Ok(vec![security_type])
@@ -80,14 +79,16 @@ impl SecurityType {
                 let num = reader.read_u8().await?;
 
                 if num == 0 {
-                    let _ = reader.read_u32().await?;
-                    let mut err_msg = String::new();
-                    reader.read_to_string(&mut err_msg).await?;
+                    let err_msg =
+                        crate::rfb::limits::string(reader, crate::rfb::limits::MAX_NAME).await?;
                     return Err(VncError::General(err_msg));
                 }
                 let mut sec_types = vec![];
                 for _ in 0..num {
-                    sec_types.push(reader.read_u8().await?.try_into()?);
+                    // Ignore unfamiliar advertised mechanisms; only choose a known one.
+                    if let Ok(kind) = reader.read_u8().await?.try_into() {
+                        sec_types.push(kind);
+                    }
                 }
                 tracing::trace!("Server supported security type: {:?}", sec_types);
                 Ok(sec_types)
@@ -111,15 +112,16 @@ pub(super) enum AuthResult {
     Failed = 1,
 }
 
-impl From<u32> for AuthResult {
-    /// Anything that is not a documented success is a failure.
-    ///
-    /// Upstream transmuted the word straight into this two-variant enum, so a
-    /// server returning 2 produced a value that was neither variant.
-    fn from(num: u32) -> Self {
+impl TryFrom<u32> for AuthResult {
+    type Error = VncError;
+
+    fn try_from(num: u32) -> Result<Self, Self::Error> {
         match num {
-            0 => AuthResult::Ok,
-            _ => AuthResult::Failed,
+            0 => Ok(Self::Ok),
+            1 => Ok(Self::Failed),
+            _ => Err(VncError::General(format!(
+                "Unknown authentication result: {num}"
+            ))),
         }
     }
 }
@@ -175,12 +177,95 @@ impl AuthHelper {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let result = reader.read_u32().await?;
-        Ok(result.into())
+        result.try_into()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn authentication_result_is_checked() {
+        for status in [0_u32, 1, 2, 256, u32::MAX] {
+            let (mut server, mut client) = tokio::io::duplex(4);
+            server.write_all(&status.to_be_bytes()).await.unwrap();
+            let auth = AuthHelper {
+                challenge: [0; 16],
+                key: [0; 8],
+            };
+
+            let result = auth.finish(&mut client).await;
+            match status {
+                0 => assert!(matches!(result, Ok(AuthResult::Ok))),
+                1 => assert!(matches!(result, Ok(AuthResult::Failed))),
+                _ => assert!(matches!(result, Err(VncError::General(_)))),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod negotiation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn security_values_are_not_narrowed_and_unknown_offers_are_skipped() {
+        for value in [3_u32, 257, 258, u32::MAX] {
+            assert!(
+                SecurityType::read(&mut value.to_be_bytes().as_slice(), &VncVersion::RFB33)
+                    .await
+                    .is_err()
+            );
+        }
+        let mut offers = &[3, 250, 2, 1][..];
+        assert_eq!(
+            SecurityType::read(&mut offers, &VncVersion::RFB38)
+                .await
+                .unwrap(),
+            vec![SecurityType::VncAuth, SecurityType::None]
+        );
+        assert!(offers.is_empty());
+        let mut unknown = &[1, 250][..];
+        assert!(
+            SecurityType::read(&mut unknown, &VncVersion::RFB38)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_reason_uses_its_length_and_rejects_oversized_payloads() {
+        for version in [VncVersion::RFB33, VncVersion::RFB37, VncVersion::RFB38] {
+            let mut bytes = if version == VncVersion::RFB33 {
+                vec![0; 4]
+            } else {
+                vec![0]
+            };
+            bytes.extend(2_u32.to_be_bytes());
+            bytes.extend(b"noNEXT");
+            let mut input = bytes.as_slice();
+            assert!(matches!(SecurityType::read(&mut input, &version).await,
+                Err(VncError::General(reason)) if reason == "no"));
+            assert_eq!(input, b"NEXT");
+            let mut bytes = if version == VncVersion::RFB33 {
+                vec![0; 4]
+            } else {
+                vec![0]
+            };
+            bytes.extend(u32::MAX.to_be_bytes());
+            assert!(matches!(
+                SecurityType::read(&mut bytes.as_slice(), &version).await,
+                Err(VncError::General(_))
+            ));
+        }
+    }
+}
+
+/// Local to this copy: the security handshake by exact bytes, and the DES key.
+#[cfg(test)]
+mod wire_tests {
     use super::*;
 
     // ------------------------------------------------------- the security type
@@ -200,6 +285,7 @@ mod tests {
             (20, SecurityType::GtkVncSasl),
             (21, SecurityType::Md5Hash),
             (22, SecurityType::ColinDeanXvp),
+            (30, SecurityType::AppleArd),
         ] {
             assert_eq!(SecurityType::try_from(byte).unwrap(), expected);
             assert_eq!(u8::from(expected), byte, "the round trip has to hold");
@@ -208,9 +294,8 @@ mod tests {
 
     #[test]
     fn an_undocumented_security_type_is_refused_rather_than_reinterpreted() {
-        // Upstream transmuted the byte into this enum after checking it against a list,
-        // which is undefined behaviour the moment the list and the discriminants drift
-        // apart. Anything unlisted has to be an error instead.
+        // The byte comes off the wire, and an enum built from it has to be one of the
+        // variants or an error -- never a reinterpretation.
         for byte in [3u8, 4, 7, 15, 23, 200, 255] {
             match SecurityType::try_from(byte) {
                 Err(VncError::InvalidSecurityType(n)) => assert_eq!(n, byte),
@@ -243,27 +328,15 @@ mod tests {
         // saying why follows. Reporting that verbatim is the only way the user learns
         // what a server objected to.
         let mut bytes = vec![0u8];
-        bytes.extend_from_slice(&11u32.to_be_bytes());
+        bytes.extend_from_slice(&16u32.to_be_bytes());
         bytes.extend_from_slice(b"too many clients");
 
         let result = SecurityType::read(&mut &bytes[..], &VncVersion::RFB38).await;
 
         match result {
-            Err(VncError::General(msg)) => assert!(msg.contains("too many"), "got {msg:?}"),
+            Err(VncError::General(msg)) => assert_eq!(msg, "too many clients"),
             other => panic!("{other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn an_unknown_type_in_the_list_is_refused() {
-        let bytes = [2u8, 1, 99];
-
-        let result = SecurityType::read(&mut &bytes[..], &VncVersion::RFB38).await;
-
-        assert!(
-            matches!(result, Err(VncError::InvalidSecurityType(99))),
-            "{result:?}"
-        );
     }
 
     #[tokio::test]
@@ -290,24 +363,8 @@ mod tests {
         let result = SecurityType::read(&mut &bytes[..], &VncVersion::RFB33).await;
 
         match result {
-            Err(VncError::General(msg)) => assert!(msg.contains("no access"), "got {msg:?}"),
+            Err(VncError::General(msg)) => assert_eq!(msg, "no access"),
             other => panic!("{other:?}"),
-        }
-    }
-
-    // ----------------------------------------------------------- the auth result
-
-    #[test]
-    fn anything_that_is_not_zero_is_a_failure() {
-        // Upstream transmuted this word into a two-variant enum, so a server answering
-        // 2 produced a value that was neither `Ok` nor `Failed` -- and then matched
-        // against both arms without hitting either.
-        assert!(matches!(AuthResult::from(0), AuthResult::Ok));
-        for word in [1u32, 2, 3, 0xffff_ffff] {
-            assert!(
-                matches!(AuthResult::from(word), AuthResult::Failed),
-                "{word} should be a failure"
-            );
         }
     }
 
@@ -376,23 +433,5 @@ mod tests {
 
         assert_eq!(first.len(), 16, "the response is the challenge, encrypted");
         assert_ne!(first, second, "a different password gave the same response");
-    }
-
-    #[tokio::test]
-    async fn the_result_word_decides_whether_the_password_was_accepted() {
-        let challenge = [0u8; 16];
-
-        for (word, accepted) in [(0u32, true), (1, false)] {
-            let helper = AuthHelper::read(&mut &challenge[..], "pw").await.unwrap();
-            let reply = word.to_be_bytes();
-            let mut stream = tokio::io::join(&reply[..], Vec::new());
-            let result = helper.finish(&mut stream).await.unwrap();
-
-            assert_eq!(
-                matches!(result, AuthResult::Ok),
-                accepted,
-                "the word {word} was read wrongly"
-            );
-        }
     }
 }

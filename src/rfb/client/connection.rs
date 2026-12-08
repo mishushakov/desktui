@@ -1,13 +1,16 @@
 //! The connected client: one task decoding the server's stream, one writing ours.
 //!
-//! Rewritten from upstream, which bridged the socket into the decoder through a
-//! 4096-deep channel of `Vec<u8>` chunks so the same code could run on wasm.
-//! Every byte was copied twice on the way in, which on multi-megabyte frames is
-//! the difference between comfortable and not. Here the reader decodes straight
-//! from a buffered read half.
+//! Upstream bridges the socket into the decoder through a 4096-deep channel of
+//! `Vec<u8>` chunks, so that the same code runs on wasm, where the socket is a
+//! JavaScript stream. Every byte is copied twice on the way in, which on
+//! multi-megabyte frames is the difference between comfortable and not. Here the
+//! reader decodes straight from a buffered read half. Everything else follows
+//! upstream: the framebuffer size lives in one atomic shared between the decoder,
+//! which learns of resizes, and the input path, which sizes refresh requests.
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
@@ -17,21 +20,44 @@ use tracing::*;
 
 use super::clipboard;
 use super::messages::{ClientMsg, ServerMsg};
-use crate::remote::{Rect, ResizeStatus, ScreenInfo, ScreenLayout};
-use crate::rfb::{PixelFormat, VncEncoding, VncError, VncEvent, X11Event, codec};
+use crate::rfb::{
+    DesktopUpdate, PixelFormat, Rect, VncEncoding, VncError, VncEvent, X11Event, codec, limits,
+};
 
-const CHANNEL_SIZE: usize = 4096;
+const INPUT_CHANNEL_SIZE: usize = 4096;
+/// Upstream's is two, which makes the decoder wait on the consumer after every
+/// other event. The session here reads events from a `select!` alongside terminal
+/// input and render ticks, and a decoder held that short serialises decoding with
+/// drawing.
+const OUTPUT_CHANNEL_SIZE: usize = 4096;
 
 /// Read buffer for the decode side, large enough that a rectangle's worth of
 /// pixels rarely needs more than a couple of syscalls.
 const READ_BUFFER: usize = 256 * 1024;
 
-/// A desktop name longer than this is not a desktop name.
-const MAX_NAME: usize = 4096;
-
 struct ImageRect {
     rect: Rect,
     encoding: VncEncoding,
+}
+
+impl TryFrom<[u8; 12]> for ImageRect {
+    type Error = VncError;
+    fn try_from(buf: [u8; 12]) -> Result<Self, VncError> {
+        Ok(Self {
+            rect: Rect {
+                x: ((buf[0] as u16) << 8) | buf[1] as u16,
+                y: ((buf[2] as u16) << 8) | buf[3] as u16,
+                width: ((buf[4] as u16) << 8) | buf[5] as u16,
+                height: ((buf[6] as u16) << 8) | buf[7] as u16,
+            },
+            encoding: VncEncoding::from_wire(
+                ((buf[8] as u32) << 24)
+                    | ((buf[9] as u32) << 16)
+                    | ((buf[10] as u32) << 8)
+                    | (buf[11] as u32),
+            )?,
+        })
+    }
 }
 
 impl ImageRect {
@@ -39,62 +65,33 @@ impl ImageRect {
     where
         S: AsyncRead + Unpin,
     {
-        let mut buf = [0_u8; 12];
-        reader.read_exact(&mut buf).await?;
-        let encoding_id = u32::from_be_bytes(buf[8..12].try_into().unwrap());
-        // An encoding we never asked for cannot be skipped: without knowing its
-        // length there is no way back to a rectangle boundary. Upstream turned
-        // unknown ids into `Raw` and then read a rectangle's worth of pixels out
-        // of a stream holding something else entirely.
-        let encoding = VncEncoding::try_from(encoding_id).map_err(|unknown| {
-            VncError::General(format!(
-                "server used encoding {} which was never requested",
-                unknown.0
-            ))
-        })?;
-        Ok(Self {
-            rect: Rect {
-                x: u16::from_be_bytes(buf[0..2].try_into().unwrap()),
-                y: u16::from_be_bytes(buf[2..4].try_into().unwrap()),
-                width: u16::from_be_bytes(buf[4..6].try_into().unwrap()),
-                height: u16::from_be_bytes(buf[6..8].try_into().unwrap()),
-            },
-            encoding,
-        })
+        let mut rect_buf = [0_u8; 12];
+        reader.read_exact(&mut rect_buf).await?;
+        rect_buf.try_into()
     }
 }
 
-/// The framebuffer size implied by an event, or the current one if it says nothing.
-///
-/// A refused resize request is the case that matters: the spec leaves the
-/// dimensions of such a reply undefined, so adopting them would poison every
-/// later refresh request.
-fn adopt_size(current: (u16, u16), event: &VncEvent) -> (u16, u16) {
-    match event {
-        VncEvent::SetResolution(screen) => (screen.width, screen.height),
-        VncEvent::DesktopLayout(layout)
-            if !layout.is_reply_to_us() || layout.status == ResizeStatus::Success =>
-        {
-            (layout.screen.width, layout.screen.height)
-        }
-        _ => current,
-    }
+/// The framebuffer size is shared between the decoder, which learns of resizes,
+/// and the input path, which sizes refresh requests; pack it into one atomic.
+fn pack_screen((width, height): (u16, u16)) -> u32 {
+    (u32::from(width) << 16) | u32::from(height)
+}
+
+fn unpack_screen(packed: u32) -> (u16, u16) {
+    ((packed >> 16) as u16, packed as u16)
 }
 
 struct VncInner {
     name: String,
-    /// Current framebuffer size.
-    ///
-    /// Upstream took this from `ServerInit` and never touched it again, so every
-    /// refresh after a resize asked for the wrong rectangle. It is kept in step
-    /// here as resolution events pass through to the caller.
-    screen: (u16, u16),
+    screen: Arc<AtomicU32>,
     input_ch: Sender<ClientMsg>,
     output_ch: Receiver<VncEvent>,
     tasks: Vec<JoinHandle<()>>,
     closed: bool,
 }
 
+/// The instance of a connected vnc client
+///
 impl VncInner {
     async fn new<S>(
         mut stream: S,
@@ -107,8 +104,8 @@ impl VncInner {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (output_tx, output_rx) = channel(CHANNEL_SIZE);
-        let (input_tx, input_rx) = channel(CHANNEL_SIZE);
+        let (input_ch_tx, input_ch_rx) = channel(INPUT_CHANNEL_SIZE);
+        let (output_ch_tx, output_ch_rx) = channel(OUTPUT_CHANNEL_SIZE);
 
         trace!("client init msg");
         send_client_init(&mut stream, shared).await?;
@@ -117,13 +114,15 @@ impl VncInner {
         let adopted_server_format = pixel_format.is_none();
         let (name, (width, height)) =
             read_server_init(&mut stream, &mut pixel_format, &|e| async {
-                output_tx.send(e).await?;
+                output_ch_tx.send(e).await?;
                 Ok(())
             })
             .await?;
 
+        let screen = Arc::new(AtomicU32::new(pack_screen((width, height))));
+        let decoder_screen = Arc::clone(&screen);
         trace!("client encodings: {:?}", encodings);
-        send_client_encoding(&mut stream, encodings, quality, compression).await?;
+        send_client_encoding(&mut stream, &encodings, quality, compression).await?;
 
         // Nothing extended goes out here. A server that understands the extension
         // answers the `SetEncodings` above with a `caps` message, and ours is the reply
@@ -132,11 +131,12 @@ impl VncInner {
         // extended `ClientCutText` is negative, and macOS's Screen Sharing reads that as
         // a protocol error and hangs up.
 
-        // Start with a non-incremental request. Besides fetching the first frame,
-        // this is the only way to learn the screen layout: a server supporting
-        // ExtendedDesktopSize must answer a non-incremental request with a layout
-        // rectangle, and its absence is how we discover it does not.
-        input_tx
+        trace!("Require the first frame");
+        // Besides fetching the first frame, a non-incremental request is the only way
+        // to learn the screen layout: a server supporting ExtendedDesktopSize must
+        // answer one with a layout rectangle, and its absence is how we discover it
+        // does not.
+        input_ch_tx
             .send(ClientMsg::FramebufferUpdateRequest(
                 Rect {
                     x: 0,
@@ -155,127 +155,141 @@ impl VncInner {
 
         let (read_half, write_half) = tokio::io::split(stream);
 
+        // start the decoding thread
         let reader = tokio::spawn(async move {
+            trace!("Decoding thread starts");
             let mut reader = BufReader::with_capacity(READ_BUFFER, read_half);
             let output_func = |e| {
-                let tx = output_tx.clone();
+                let tx = output_ch_tx.clone();
                 async move {
                     tx.send(e).await?;
                     Ok(())
                 }
             };
-            if let Err(err) = read_loop(&mut reader, &pf, &output_func).await {
+            let result =
+                read_vnc_messages(&mut reader, &pf, &output_func, &encodings, &decoder_screen)
+                    .await;
+            if let Err(err) = result {
                 match &err {
                     // The peer going away is how a session normally ends.
                     VncError::IoError(io) if io.kind() == std::io::ErrorKind::UnexpectedEof => {
                         trace!("server closed the connection");
                     }
-                    _ => error!("error while decoding: {err:?}"),
+                    _ => error!("Error occurs during the decoding {err:?}"),
                 }
                 let _ = output_func(VncEvent::Error(err.to_string())).await;
             }
-            trace!("decode task stops");
+            trace!("Decoding thread stops");
         });
 
+        // start the traffic process thread
         let writer = tokio::spawn(async move {
-            write_loop(write_half, input_rx).await;
-            trace!("write task stops");
+            trace!("Net Connection thread starts");
+            write_loop(write_half, input_ch_rx).await;
+            trace!("Net Connection thread stops");
         });
 
-        info!("VNC client {name} starts");
+        info!("VNC Client {name} starts");
         Ok(Self {
             name,
-            screen: (width, height),
-            input_ch: input_tx,
-            output_ch: output_rx,
+            screen,
+            input_ch: input_ch_tx,
+            output_ch: output_ch_rx,
             tasks: vec![reader, writer],
             closed: false,
         })
     }
 
-    async fn input(&mut self, event: X11Event) -> Result<(), VncError> {
+    fn input_message(&self, event: X11Event) -> Result<ClientMsg, VncError> {
         if self.closed {
-            return Err(VncError::ClientNotRunning);
+            Err(VncError::ClientNotRunning)
+        } else {
+            let (width, height) = unpack_screen(self.screen.load(Ordering::Acquire));
+            let msg = match event {
+                X11Event::Refresh => ClientMsg::FramebufferUpdateRequest(
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    },
+                    1,
+                ),
+                X11Event::FullRefresh => ClientMsg::FramebufferUpdateRequest(
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    },
+                    0, // non-incremental: server sends entire framebuffer
+                ),
+                X11Event::KeyEvent(key) => ClientMsg::KeyEvent(key.keycode, key.down),
+                X11Event::PointerEvent(mouse) => {
+                    ClientMsg::PointerEvent(mouse.position_x, mouse.position_y, mouse.bottons)
+                }
+                X11Event::CopyText(text) => {
+                    if text.len() > limits::MAX_TEXT {
+                        return Err(VncError::General(format!(
+                            "clipboard text of {} bytes is over the {} byte limit",
+                            text.len(),
+                            limits::MAX_TEXT
+                        )));
+                    }
+                    ClientMsg::ClientCutText(text)
+                }
+                X11Event::ClipboardCaps => ClientMsg::ExtendedCutText(clipboard::caps()),
+                X11Event::ClipboardRequest => ClientMsg::ExtendedCutText(clipboard::request()),
+                X11Event::ClipboardNotify => ClientMsg::ExtendedCutText(clipboard::notify()),
+                X11Event::ClipboardProvide(text) => {
+                    ClientMsg::ExtendedCutText(clipboard::provide(&text))
+                }
+                X11Event::SetDesktopSize(layout) => ClientMsg::SetDesktopSize(layout),
+                X11Event::EnableContinuousUpdates { enable, rect } => {
+                    ClientMsg::EnableContinuousUpdates { enable, rect }
+                }
+                X11Event::Fence { flags, payload } => ClientMsg::Fence { flags, payload },
+            };
+            Ok(msg)
         }
-        let msg = match event {
-            X11Event::Refresh => ClientMsg::FramebufferUpdateRequest(self.full_rect(), 1),
-            X11Event::FullRefresh => ClientMsg::FramebufferUpdateRequest(self.full_rect(), 0),
-            X11Event::KeyEvent(key) => ClientMsg::KeyEvent(key.keysym, key.down),
-            X11Event::PointerEvent(mouse) => {
-                ClientMsg::PointerEvent(mouse.x, mouse.y, mouse.buttons)
-            }
-            X11Event::CopyText(text) => ClientMsg::ClientCutText(text),
-            X11Event::ClipboardCaps => ClientMsg::ExtendedCutText(clipboard::caps()),
-            X11Event::ClipboardRequest => ClientMsg::ExtendedCutText(clipboard::request()),
-            X11Event::ClipboardNotify => ClientMsg::ExtendedCutText(clipboard::notify()),
-            X11Event::ClipboardProvide(text) => {
-                ClientMsg::ExtendedCutText(clipboard::provide(&text))
-            }
-            X11Event::SetDesktopSize {
-                width,
-                height,
-                screens,
-            } => ClientMsg::SetDesktopSize {
-                width,
-                height,
-                screens,
-            },
-            X11Event::EnableContinuousUpdates { enable, rect } => {
-                ClientMsg::EnableContinuousUpdates { enable, rect }
-            }
-            X11Event::Fence { flags, payload } => ClientMsg::Fence { flags, payload },
-        };
-        self.input_ch.send(msg).await?;
-        Ok(())
-    }
-
-    fn full_rect(&self) -> Rect {
-        Rect {
-            x: 0,
-            y: 0,
-            width: self.screen.0,
-            height: self.screen.1,
-        }
-    }
-
-    /// Keep the cached size in step with what the caller is being told.
-    fn observe(&mut self, event: &VncEvent) {
-        self.screen = adopt_size(self.screen, event);
     }
 
     async fn recv_event(&mut self) -> Result<VncEvent, VncError> {
         if self.closed {
-            return Err(VncError::ClientNotRunning);
-        }
-        match self.output_ch.recv().await {
-            Some(e) => {
-                self.observe(&e);
-                Ok(e)
-            }
-            None => {
-                self.closed = true;
-                Err(VncError::ClientNotRunning)
+            Err(VncError::ClientNotRunning)
+        } else {
+            match self.output_ch.recv().await {
+                Some(e) => Ok(e),
+                None => {
+                    self.closed = true;
+                    Err(VncError::ClientNotRunning)
+                }
             }
         }
     }
 
-    fn close(&mut self) {
+    /// Stop the VNC engine and release resources
+    ///
+    fn close(&mut self) -> Result<(), VncError> {
         for task in self.tasks.drain(..) {
             task.abort();
         }
         self.closed = true;
+        Ok(())
     }
 }
 
 impl Drop for VncInner {
     fn drop(&mut self) {
-        info!("VNC client {} stops", self.name);
-        self.close();
+        info!("VNC Client {} stops", self.name);
+        let _ = self.close();
     }
 }
 
 pub struct VncClient {
+    server_name: Arc<str>,
     inner: Arc<Mutex<VncInner>>,
+    screen: Arc<AtomicU32>,
 }
 
 impl VncClient {
@@ -290,57 +304,78 @@ impl VncClient {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let inner = VncInner::new(
+            stream,
+            shared,
+            pixel_format,
+            encodings,
+            quality,
+            compression,
+        )
+        .await?;
         Ok(Self {
-            inner: Arc::new(Mutex::new(
-                VncInner::new(
-                    stream,
-                    shared,
-                    pixel_format,
-                    encodings,
-                    quality,
-                    compression,
-                )
-                .await?,
-            )),
+            server_name: Arc::from(inner.name.as_str()),
+            screen: Arc::clone(&inner.screen),
+            inner: Arc::new(Mutex::new(inner)),
         })
     }
 
-    /// Send an event to the server.
-    pub async fn input(&self, event: X11Event) -> Result<(), VncError> {
-        self.inner.lock().await.input(event).await
+    /// Desktop name advertised during the initial server handshake.
+    /// This is a server-supplied label, not an authenticated machine identity.
+    pub fn server_name(&self) -> &str {
+        &self.server_name
     }
 
-    /// Wait for the next event from the server.
+    /// The framebuffer size as the decoder last learned it: from `ServerInit`, or
+    /// from the most recent resize the server stood behind.
+    pub fn resolution(&self) -> (u16, u16) {
+        unpack_screen(self.screen.load(Ordering::Acquire))
+    }
+
+    /// Input a `X11Event` from the frontend
+    ///
+    pub async fn input(&self, event: X11Event) -> Result<(), VncError> {
+        let sender = {
+            let inner = self.inner.lock().await;
+            if inner.closed {
+                return Err(VncError::ClientNotRunning);
+            }
+            inner.input_ch.clone()
+        };
+        // Do not hold the client mutex while backpressure waits: close needs it.
+        let permit = sender.reserve().await?;
+        let inner = self.inner.lock().await;
+        permit.send(inner.input_message(event)?);
+        Ok(())
+    }
+
+    /// Receive a `VncEvent` from the engine
+    /// This function will block until a `VncEvent` is received
+    ///
     pub async fn recv_event(&self) -> Result<VncEvent, VncError> {
         self.inner.lock().await.recv_event().await
     }
 
-    /// The framebuffer size as last reported by the server.
-    pub async fn resolution(&self) -> (u16, u16) {
-        self.inner.lock().await.screen
-    }
-
-    pub async fn name(&self) -> String {
-        self.inner.lock().await.name.clone()
-    }
-
-    /// Stop the engine and release its tasks.
-    pub async fn close(&self) {
-        self.inner.lock().await.close();
+    /// Stop the VNC engine and release resources
+    ///
+    pub async fn close(&self) -> Result<(), VncError> {
+        self.inner.lock().await.close()
     }
 }
 
 impl Clone for VncClient {
     fn clone(&self) -> Self {
         Self {
+            server_name: Arc::clone(&self.server_name),
             inner: self.inner.clone(),
+            screen: Arc::clone(&self.screen),
         }
     }
 }
 
 async fn send_client_init<S>(stream: &mut S, shared: bool) -> Result<(), VncError>
 where
-    S: AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     trace!("Send shared flag: {}", shared);
     stream.write_u8(shared as u8).await?;
@@ -353,7 +388,7 @@ async fn read_server_init<S, F, Fut>(
     output_func: &F,
 ) -> Result<(String, (u16, u16)), VncError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     F: Fn(VncEvent) -> Fut,
     Fut: Future<Output = Result<(), VncError>>,
 {
@@ -366,8 +401,10 @@ where
     // | 4            | U32          | name-length                  |
     // | name-length  | U8 array     | name-string                  |
     // +--------------+--------------+------------------------------+
+
     let screen_width = stream.read_u16().await?;
     let screen_height = stream.read_u16().await?;
+    limits::dimensions(screen_width, screen_height)?;
     let mut send_our_pf = false;
 
     output_func(VncEvent::SetResolution(
@@ -383,14 +420,7 @@ where
         send_our_pf = true;
     }
 
-    // A 32-bit length is not permission to allocate: keep a plausible prefix and
-    // read past the rest so the stream stays aligned.
-    let name_len = stream.read_u32().await? as usize;
-    let keep = name_len.min(MAX_NAME);
-    let mut name_buf = vec![0_u8; keep];
-    stream.read_exact(&mut name_buf).await?;
-    discard(stream, name_len - keep).await?;
-    let name = String::from_utf8_lossy(&name_buf).into_owned();
+    let name = limits::string(stream, limits::MAX_NAME).await?;
 
     if send_our_pf {
         trace!("Send customized pixel format {:#?}", pf);
@@ -401,83 +431,35 @@ where
     Ok((name, (screen_width, screen_height)))
 }
 
-/// Read and throw away `count` bytes, to stay aligned with the stream.
-async fn discard<S>(stream: &mut S, mut count: usize) -> Result<(), VncError>
-where
-    S: AsyncRead + Unpin,
-{
-    let mut sink = [0u8; 4096];
-    while count > 0 {
-        let n = count.min(sink.len());
-        stream.read_exact(&mut sink[..n]).await?;
-        count -= n;
-    }
-    Ok(())
-}
-
 async fn send_client_encoding<S>(
     stream: &mut S,
-    encodings: Vec<VncEncoding>,
+    encodings: &[VncEncoding],
     quality: Option<u8>,
     compression: Option<u8>,
 ) -> Result<(), VncError>
 where
-    S: AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     // The hints are encoding numbers with no rectangle behind them, so they belong in
     // the same list -- and it has to be one message, because a second `SetEncodings`
     // replaces the first rather than adding to it.
-    let mut ids: Vec<i32> = encodings.into_iter().map(|e| e as i32).collect();
+    let mut ids: Vec<i32> = encodings.iter().map(|e| *e as i32).collect();
     if let Some(level) = quality {
         ids.push(crate::rfb::hint::quality(level));
     }
     if let Some(level) = compression {
         ids.push(crate::rfb::hint::compression(level));
     }
-    ClientMsg::SetEncodingsRaw(ids).write(stream).await?;
+    ClientMsg::SetEncodings(ids).write(stream).await?;
     Ok(())
 }
 
-/// Read the payload of an `ExtendedDesktopSize` rectangle.
-///
-/// ```text
-/// | 1                      | U8       | number-of-screens |
-/// | 3                      |          | padding           |
-/// | number-of-screens * 16 | SCREEN[] | screens           |
-/// ```
-///
-/// The rectangle's x and y carry the reason and status codes rather than a
-/// position, and its width and height are the new framebuffer size.
-async fn read_extended_desktop_size<S>(
-    reader: &mut S,
-    rect: &Rect,
-) -> Result<ScreenLayout, VncError>
-where
-    S: AsyncRead + Unpin,
-{
-    let count = reader.read_u8().await?;
-    let mut padding = [0u8; 3];
-    reader.read_exact(&mut padding).await?;
-
-    let mut screens = Vec::with_capacity(usize::from(count));
-    for _ in 0..count {
-        let mut buf = [0u8; ScreenInfo::WIRE_LEN];
-        reader.read_exact(&mut buf).await?;
-        screens.push(ScreenInfo::decode(&buf));
-    }
-
-    Ok(ScreenLayout {
-        screen: (rect.width, rect.height).into(),
-        screens,
-        reason: rect.x,
-        status: ResizeStatus::from_wire(rect.y),
-    })
-}
-
-async fn read_loop<S, F, Fut>(
+async fn read_vnc_messages<S, F, Fut>(
     stream: &mut S,
     pf: &PixelFormat,
     output_func: &F,
+    encodings: &[VncEncoding],
+    shared_screen: &AtomicU32,
 ) -> Result<(), VncError>
 where
     S: AsyncRead + Unpin,
@@ -488,7 +470,9 @@ where
     let mut zrle_decoder = codec::ZrleDecoder::new();
     let mut tight_decoder = codec::TightDecoder::new();
     let mut cursor = codec::CursorDecoder::new();
+    let mut screen = unpack_screen(shared_screen.load(Ordering::Acquire));
 
+    // main decoding loop
     loop {
         let server_msg = ServerMsg::read(stream).await?;
         trace!("Server message got: {:?}", server_msg);
@@ -496,6 +480,29 @@ where
             ServerMsg::FramebufferUpdate(rect_num) => {
                 for _ in 0..rect_num {
                     let rect = ImageRect::read(stream).await?;
+                    // An encoding we never asked for cannot be skipped: without
+                    // knowing its length there is no way back to a rectangle boundary.
+                    if rect.encoding != VncEncoding::Raw && !encodings.contains(&rect.encoding) {
+                        return Err(VncError::General(format!(
+                            "server used encoding {:?} which was never requested",
+                            rect.encoding
+                        )));
+                    }
+                    // Pseudo-rectangles put other things in the position and size
+                    // fields: a cursor's hotspot, a resize's reason, nothing at all.
+                    if !matches!(
+                        rect.encoding,
+                        VncEncoding::DesktopSizePseudo
+                            | VncEncoding::ExtendedDesktopSizePseudo
+                            | VncEncoding::LastRectPseudo
+                            | VncEncoding::CursorPseudo
+                            | VncEncoding::QemuLedStatePseudo
+                            | VncEncoding::FencePseudo
+                            | VncEncoding::ContinuousUpdatesPseudo
+                            | VncEncoding::ExtendedClipboardPseudo
+                    ) {
+                        limits::rectangle(&rect.rect, screen)?;
+                    }
 
                     match rect.encoding {
                         VncEncoding::Raw => {
@@ -509,6 +516,7 @@ where
                             let mut src_rect = rect.rect;
                             src_rect.x = source_x;
                             src_rect.y = source_y;
+                            limits::rectangle(&src_rect, screen)?;
                             output_func(VncEvent::Copy(rect.rect, src_rect)).await?;
                         }
                         VncEncoding::Tight => {
@@ -524,22 +532,38 @@ where
                         VncEncoding::CursorPseudo => {
                             cursor.decode(pf, &rect.rect, stream, output_func).await?;
                         }
+                        VncEncoding::ExtendedDesktopSizePseudo => {
+                            let update = DesktopUpdate::read(stream, rect.rect).await?;
+                            // Applied as it arrives, whatever the reason. The spec allows
+                            // a reply to our own request to share an update with other
+                            // rectangles, and servers such as wayvnc announce a layout
+                            // before the pixels for it in the same message, so the new
+                            // bounds have to be in force before those are checked. A
+                            // refused reply carries no layout: its dimensions are
+                            // undefined on the wire.
+                            if let Some(layout) = &update.layout {
+                                screen = (layout.width, layout.height);
+                                shared_screen.store(pack_screen(screen), Ordering::Release);
+                            }
+                            debug!(
+                                "desktop layout: {:?} {:?} {:?}",
+                                update.reason,
+                                update.status,
+                                update.layout.as_ref().map(|l| (l.width, l.height))
+                            );
+                            output_func(VncEvent::DesktopUpdate(update)).await?;
+                        }
                         VncEncoding::DesktopSizePseudo => {
+                            limits::dimensions(rect.rect.width, rect.rect.height)?;
+                            if rect.rect.x != 0 || rect.rect.y != 0 {
+                                return Err(VncError::InvalidImageData);
+                            }
+                            screen = (rect.rect.width, rect.rect.height);
+                            shared_screen.store(pack_screen(screen), Ordering::Release);
                             output_func(VncEvent::SetResolution(
                                 (rect.rect.width, rect.rect.height).into(),
                             ))
                             .await?;
-                        }
-                        VncEncoding::ExtendedDesktopSizePseudo => {
-                            let layout = read_extended_desktop_size(stream, &rect.rect).await?;
-                            debug!(
-                                "desktop layout: {}x{} reason={} status={:?}",
-                                layout.screen.width,
-                                layout.screen.height,
-                                layout.reason,
-                                layout.status
-                            );
-                            output_func(VncEvent::DesktopLayout(layout)).await?;
                         }
                         VncEncoding::QemuLedStatePseudo => {
                             // One byte: scroll lock, num lock, caps lock.
@@ -563,13 +587,16 @@ where
                                 rect.encoding
                             )));
                         }
-                        VncEncoding::LastRectPseudo => break,
+                        VncEncoding::LastRectPseudo => {
+                            break;
+                        }
                     }
                 }
                 // Tell the caller the update is complete, so it can ask for the
                 // next one instead of guessing on a timer.
                 output_func(VncEvent::FramebufferUpdateEnd).await?;
             }
+            // SetColorMapEntries,
             ServerMsg::Bell => {
                 output_func(VncEvent::Bell).await?;
             }
@@ -620,14 +647,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rfb::{DesktopReason, DesktopStatus};
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    /// Run `read_loop` over a canned server stream and collect what came out.
-    ///
-    /// The stream always ends short, so the loop finishes with an EOF error; the
-    /// events emitted before that are what is under test.
-    async fn events_from(mut bytes: &[u8]) -> Vec<VncEvent> {
+    /// Everything this client can negotiate, so that no test trips over the
+    /// "never requested" check unless it means to.
+    const ALL: &[VncEncoding] = &[
+        VncEncoding::Raw,
+        VncEncoding::CopyRect,
+        VncEncoding::Tight,
+        VncEncoding::Zrle,
+        VncEncoding::CursorPseudo,
+        VncEncoding::DesktopSizePseudo,
+        VncEncoding::LastRectPseudo,
+        VncEncoding::ExtendedDesktopSizePseudo,
+        VncEncoding::QemuLedStatePseudo,
+        VncEncoding::FencePseudo,
+        VncEncoding::ContinuousUpdatesPseudo,
+        VncEncoding::ExtendedClipboardPseudo,
+    ];
+
+    /// Run the decode loop over a canned server stream with the given negotiated
+    /// encodings and framebuffer size, and collect what came out of it: the loop's
+    /// result, the events, and the framebuffer size it ended up believing in.
+    async fn run_with(
+        mut bytes: &[u8],
+        encodings: &[VncEncoding],
+        screen: (u16, u16),
+    ) -> (Result<(), VncError>, Vec<VncEvent>, (u16, u16)) {
         let collected = Rc::new(RefCell::new(Vec::new()));
         let sink = |event: VncEvent| {
             let collected = Rc::clone(&collected);
@@ -636,13 +684,36 @@ mod tests {
                 Ok(())
             }
         };
-        let pf = PixelFormat::bgra();
-        let err = read_loop(&mut bytes, &pf, &sink).await.unwrap_err();
+        let shared = AtomicU32::new(pack_screen(screen));
+        let result =
+            read_vnc_messages(&mut bytes, &PixelFormat::bgra(), &sink, encodings, &shared).await;
+        let events = collected.borrow().clone();
+        (
+            result,
+            events,
+            unpack_screen(shared.load(Ordering::Acquire)),
+        )
+    }
+
+    async fn run(
+        bytes: &[u8],
+        screen: (u16, u16),
+    ) -> (Result<(), VncError>, Vec<VncEvent>, (u16, u16)) {
+        run_with(bytes, ALL, screen).await
+    }
+
+    /// Run over a canned stream and collect the events.
+    ///
+    /// The stream always ends short, so the loop finishes with an EOF error; the
+    /// events emitted before that are what is under test.
+    async fn events_from(bytes: &[u8]) -> Vec<VncEvent> {
+        let (result, events, _) = run(bytes, (800, 600)).await;
+        let err = result.unwrap_err();
         assert!(
             matches!(&err, VncError::IoError(io) if io.kind() == std::io::ErrorKind::UnexpectedEof),
             "expected the stream to run out, got {err:?}"
         );
-        collected.borrow().clone()
+        events
     }
 
     /// A `FramebufferUpdate` header for `n` rectangles.
@@ -659,6 +730,16 @@ mod tests {
         v.extend_from_slice(&w.to_be_bytes());
         v.extend_from_slice(&h.to_be_bytes());
         v.extend_from_slice(&encoding.to_be_bytes());
+        v
+    }
+
+    /// One `SCREEN` entry of an `ExtendedDesktopSize` rectangle.
+    fn screen_entry(id: u32, x: u16, y: u16, w: u16, h: u16, flags: u32) -> Vec<u8> {
+        let mut v = id.to_be_bytes().to_vec();
+        for n in [x, y, w, h] {
+            v.extend_from_slice(&n.to_be_bytes());
+        }
+        v.extend_from_slice(&flags.to_be_bytes());
         v
     }
 
@@ -711,21 +792,18 @@ mod tests {
         stream.extend(rect_header(1, 0, 1600, 833, -308));
         stream.push(1); // one screen
         stream.extend_from_slice(&[0, 0, 0]); // padding
-        stream.extend_from_slice(&[0x00, 0x00, 0x00, 0x2a]); // id 42
-        stream.extend_from_slice(&[0x00, 0x00]); // x
-        stream.extend_from_slice(&[0x00, 0x00]); // y
-        stream.extend_from_slice(&[0x06, 0x40]); // width 1600
-        stream.extend_from_slice(&[0x03, 0x41]); // height 833
-        stream.extend_from_slice(&[0x00, 0x00, 0x00, 0x07]); // flags
+        stream.extend(screen_entry(42, 0, 0, 1600, 833, 7));
 
         let events = events_from(&stream).await;
         match &events[0] {
-            VncEvent::DesktopLayout(layout) => {
-                assert_eq!(layout.reason, 1);
-                assert!(layout.is_reply_to_us());
-                assert_eq!(layout.status, ResizeStatus::Success);
-                assert_eq!(layout.screen.width, 1600);
-                assert_eq!(layout.screen.height, 833);
+            VncEvent::DesktopUpdate(update) => {
+                assert_eq!(update.reason, DesktopReason::ThisClient);
+                assert_eq!(update.status, DesktopStatus::Success);
+                let layout = update
+                    .layout
+                    .as_ref()
+                    .expect("an accepted reply carries its layout");
+                assert_eq!((layout.width, layout.height), (1600, 833));
                 assert_eq!(layout.screens.len(), 1);
                 assert_eq!(layout.screens[0].id, 42);
                 assert_eq!(layout.screens[0].flags, 7);
@@ -745,10 +823,10 @@ mod tests {
 
         let events = events_from(&stream).await;
         match &events[0] {
-            VncEvent::DesktopLayout(layout) => {
-                assert!(layout.is_reply_to_us());
-                assert_eq!(layout.status, ResizeStatus::Prohibited);
-                assert!(layout.screens.is_empty());
+            VncEvent::DesktopUpdate(update) => {
+                assert_eq!(update.reason, DesktopReason::ThisClient);
+                assert_eq!(update.status, DesktopStatus::Prohibited);
+                assert!(update.layout.is_none(), "a refusal's geometry is undefined");
             }
             other => panic!("expected a desktop layout, got {other:?}"),
         }
@@ -764,8 +842,8 @@ mod tests {
 
         let events = events_from(&stream).await;
         match &events[0] {
-            VncEvent::DesktopLayout(layout) => {
-                assert_eq!(layout.status, ResizeStatus::Forwarded);
+            VncEvent::DesktopUpdate(update) => {
+                assert_eq!(update.status, DesktopStatus::Forwarded);
             }
             other => panic!("expected a desktop layout, got {other:?}"),
         }
@@ -780,12 +858,77 @@ mod tests {
 
         let events = events_from(&stream).await;
         match &events[0] {
-            VncEvent::DesktopLayout(layout) => {
-                assert!(!layout.is_reply_to_us());
-                assert_eq!(layout.screen.width, 1280);
+            VncEvent::DesktopUpdate(update) => {
+                assert_eq!(update.reason, DesktopReason::Server);
+                assert_eq!(update.layout.as_ref().map(|l| l.width), Some(1280));
             }
             other => panic!("expected a desktop layout, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn the_framebuffer_size_follows_layouts_the_server_stands_behind() {
+        // A refusal leaves the dimensions undefined -- the spec says so -- and adopting
+        // them would size every later refresh request for a framebuffer that does not
+        // exist. Everything else is the real size, whoever asked for it.
+        for (reason, status, w, h, expected) in [
+            (1u16, 1u16, 0u16, 0u16, (1024u16, 768u16)), // refused: unchanged
+            (1, 4, 1024, 768, (1024, 768)),              // forwarded: not yet
+            (1, 0, 1600, 833, (1600, 833)),              // accepted
+            (0, 0, 800, 600, (800, 600)),                // the server's own change
+            (2, 0, 640, 480, (640, 480)),                // another client's
+        ] {
+            let mut stream = update_header(1);
+            stream.extend(rect_header(reason, status, w, h, -308));
+            stream.push(0);
+            stream.extend_from_slice(&[0, 0, 0]);
+
+            let (_, _, screen) = run(&stream, (1024, 768)).await;
+            assert_eq!(screen, expected, "reason {reason} status {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_layout_in_the_same_update_as_pixels_applies_before_them() {
+        // wayvnc announces a new size and then sends pixels for it in the same
+        // FramebufferUpdate. The bounds check has to see the new size, or every
+        // rectangle past the old edge is refused.
+        let mut stream = update_header(2);
+        stream.extend(rect_header(0, 0, 160, 100, -308));
+        stream.push(1);
+        stream.extend_from_slice(&[0, 0, 0]);
+        stream.extend(screen_entry(42, 0, 0, 160, 100, 0));
+        stream.extend(rect_header(159, 99, 1, 1, 0));
+        stream.extend_from_slice(&[1, 2, 3, 4]);
+
+        let (_, events, screen) = run(&stream, (80, 60)).await;
+        assert!(
+            matches!(events[0], VncEvent::DesktopUpdate(_)),
+            "{events:?}"
+        );
+        assert!(
+            matches!(&events[1], VncEvent::RawImage(rect, data)
+                if (rect.x, rect.y) == (159, 99) && data == &[1, 2, 3, 4]),
+            "{events:?}"
+        );
+        assert!(matches!(events[2], VncEvent::FramebufferUpdateEnd));
+        assert_eq!(screen, (160, 100));
+    }
+
+    #[tokio::test]
+    async fn a_rectangle_past_the_edge_of_the_framebuffer_is_refused() {
+        // A rectangle the framebuffer cannot hold is a server gone wrong, and the
+        // decoder would otherwise read a rectangle's worth of pixels into nowhere.
+        let mut stream = update_header(1);
+        stream.extend(rect_header(80, 0, 1, 1, 0));
+        stream.extend_from_slice(&[0; 4]);
+
+        let (result, events, _) = run(&stream, (80, 60)).await;
+        assert!(
+            matches!(result, Err(VncError::InvalidImageData)),
+            "{result:?}"
+        );
+        assert!(events.is_empty());
     }
 
     #[tokio::test]
@@ -873,17 +1016,8 @@ mod tests {
         let mut stream = update_header(1);
         stream.extend(rect_header(0, 0, 0, 0, -313));
 
-        let collected = Rc::new(RefCell::new(Vec::new()));
-        let sink = |event: VncEvent| {
-            let collected = Rc::clone(&collected);
-            async move {
-                collected.borrow_mut().push(event);
-                Ok(())
-            }
-        };
-        let pf = PixelFormat::bgra();
-        let mut slice = stream.as_slice();
-        let err = read_loop(&mut slice, &pf, &sink).await.unwrap_err();
+        let (result, _, _) = run(&stream, (800, 600)).await;
+        let err = result.unwrap_err();
         assert!(err.to_string().contains("as a rectangle"), "{err}");
     }
 
@@ -892,38 +1026,36 @@ mod tests {
         let mut stream = update_header(1);
         stream.extend(rect_header(0, 0, 640, 480, -223));
 
-        let events = events_from(&stream).await;
+        let (_, events, screen) = run(&stream, (800, 600)).await;
         match &events[0] {
-            VncEvent::SetResolution(screen) => {
-                assert_eq!((screen.width, screen.height), (640, 480));
+            VncEvent::SetResolution(size) => {
+                assert_eq!((size.width, size.height), (640, 480));
             }
             other => panic!("expected a resolution, got {other:?}"),
         }
+        assert_eq!(screen, (640, 480));
     }
 
     #[tokio::test]
     async fn an_unrequested_encoding_is_an_error_not_a_guess() {
         // Guessing would mean reading a rectangle's worth of pixels out of a
-        // stream that holds something else, and never resynchronising.
-        let mut stream: &[u8] = &{
-            let mut v = update_header(1);
-            v.extend(rect_header(0, 0, 4, 4, 5)); // Hextile, never requested
-            v.extend_from_slice(&[0; 64]);
-            v
-        };
-        let collected = Rc::new(RefCell::new(Vec::new()));
-        let sink = |event: VncEvent| {
-            let collected = Rc::clone(&collected);
-            async move {
-                collected.borrow_mut().push(event);
-                Ok(())
-            }
-        };
-        let pf = PixelFormat::bgra();
-        let err = read_loop(&mut stream, &pf, &sink).await.unwrap_err();
-        let message = err.to_string();
+        // stream that holds something else, and never resynchronising. Hextile
+        // first, which this client does not implement at all.
+        let mut stream = update_header(1);
+        stream.extend(rect_header(0, 0, 4, 4, 5));
+        stream.extend_from_slice(&[0; 64]);
+
+        let (result, _, _) = run(&stream, (800, 600)).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("encoding 5"), "{message}");
+
+        // Then ZRLE, which it implements but did not ask for this time.
+        let mut stream = update_header(1);
+        stream.extend(rect_header(0, 0, 4, 4, 16));
+
+        let (result, _, _) = run_with(&stream, &[VncEncoding::Raw], (800, 600)).await;
+        let message = result.unwrap_err().to_string();
         assert!(message.contains("never requested"), "{message}");
-        assert!(message.contains('5'), "{message}");
     }
 
     #[tokio::test]
@@ -945,18 +1077,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_colour_map_is_reported_rather_than_panicking() {
-        // Upstream had `unimplemented!()` here, so a server could panic us.
-        let mut stream: &[u8] = &[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-        let collected = Rc::new(RefCell::new(Vec::new()));
-        let sink = |event: VncEvent| {
-            let collected = Rc::clone(&collected);
-            async move {
-                collected.borrow_mut().push(event);
-                Ok(())
-            }
-        };
-        let pf = PixelFormat::bgra();
-        let err = read_loop(&mut stream, &pf, &sink).await.unwrap_err();
+        let stream: &[u8] = &[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        let (result, _, _) = run(stream, (800, 600)).await;
+        let err = result.unwrap_err();
         assert!(err.to_string().contains("colour map"), "{err}");
     }
 
@@ -980,21 +1103,9 @@ mod tests {
             bytes.extend_from_slice(&body);
         }
 
-        let mut stream: &[u8] = &bytes;
-        let collected = Rc::new(RefCell::new(Vec::new()));
-        let sink = |event: VncEvent| {
-            let collected = Rc::clone(&collected);
-            async move {
-                collected.borrow_mut().push(event);
-                Ok(())
-            }
-        };
-        let pf = PixelFormat::bgra();
         // Both messages are consumed by their lengths, so the loop runs on until the
         // stream simply ends.
-        let _ = read_loop(&mut stream, &pf, &sink).await;
-
-        let events = collected.borrow();
+        let (_, events, _) = run(&bytes, (800, 600)).await;
         assert!(
             matches!(events.first(), Some(VncEvent::ClipboardCaps(caps))
                 if caps.takes_text() && caps.unsolicited_text() == 1024),
@@ -1110,23 +1221,20 @@ mod tests {
             "a ClientCutText went out before the server offered a clipboard: {written:?}"
         );
 
+        assert_eq!(
+            unpack_screen(inner.screen.load(Ordering::Acquire)),
+            (800, 600),
+            "the size is known from ServerInit, before any rectangle arrives"
+        );
         drop(inner);
     }
 
     #[tokio::test]
     async fn an_implausible_clipboard_length_is_refused_rather_than_skipped() {
         // Just under two gigabytes: skipping it would read for minutes.
-        let mut stream: &[u8] = &[3, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff];
-        let collected = Rc::new(RefCell::new(Vec::new()));
-        let sink = |event: VncEvent| {
-            let collected = Rc::clone(&collected);
-            async move {
-                collected.borrow_mut().push(event);
-                Ok(())
-            }
-        };
-        let pf = PixelFormat::bgra();
-        let err = read_loop(&mut stream, &pf, &sink).await.unwrap_err();
+        let stream: &[u8] = &[3, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff];
+        let (result, _, _) = run(stream, (800, 600)).await;
+        let err = result.unwrap_err();
         assert!(
             err.to_string().contains("clipboard payload"),
             "expected a refusal, got {err}"
@@ -1156,71 +1264,11 @@ mod tests {
         stream.extend_from_slice(&(2_000_000u32).to_be_bytes());
         stream.extend_from_slice(b"the beginning of a very long selection");
 
-        let collected = Rc::new(RefCell::new(Vec::new()));
-        let sink = |event: VncEvent| {
-            let collected = Rc::clone(&collected);
-            async move {
-                collected.borrow_mut().push(event);
-                Ok(())
-            }
-        };
-        let pf = PixelFormat::bgra();
-        let mut slice = stream.as_slice();
-        let err = read_loop(&mut slice, &pf, &sink).await.unwrap_err();
+        let (result, _, _) = run(&stream, (800, 600)).await;
+        let err = result.unwrap_err();
         assert!(
             matches!(&err, VncError::IoError(io) if io.kind() == std::io::ErrorKind::UnexpectedEof),
             "got {err:?}"
-        );
-    }
-
-    fn layout(w: u16, h: u16, reason: u16, status: ResizeStatus) -> VncEvent {
-        VncEvent::DesktopLayout(ScreenLayout {
-            screen: (w, h).into(),
-            screens: vec![],
-            reason,
-            status,
-        })
-    }
-
-    #[test]
-    fn a_failed_resize_reply_does_not_move_the_cached_size() {
-        let start = (1024u16, 768u16);
-        assert_eq!(
-            adopt_size(start, &layout(0, 0, 1, ResizeStatus::Prohibited)),
-            start,
-            "a refusal leaves the dimensions undefined and must be ignored"
-        );
-        assert_eq!(
-            adopt_size(start, &layout(0, 0, 1, ResizeStatus::Forwarded)),
-            start,
-            "a forwarded request has not happened yet"
-        );
-        assert_eq!(
-            adopt_size(start, &layout(1600, 833, 1, ResizeStatus::Success)),
-            (1600, 833),
-            "a success must be adopted"
-        );
-        assert_eq!(
-            adopt_size(start, &layout(800, 600, 0, ResizeStatus::Success)),
-            (800, 600),
-            "a server-side change must be adopted"
-        );
-        assert_eq!(
-            adopt_size(start, &layout(640, 480, 2, ResizeStatus::Success)),
-            (640, 480),
-            "another client's change must be adopted"
-        );
-    }
-
-    #[test]
-    fn the_cached_size_follows_a_plain_resolution_event() {
-        assert_eq!(
-            adopt_size((100, 100), &VncEvent::SetResolution((1920, 1080).into())),
-            (1920, 1080)
-        );
-        assert_eq!(
-            adopt_size((100, 100), &VncEvent::FramebufferUpdateEnd),
-            (100, 100)
         );
     }
 }

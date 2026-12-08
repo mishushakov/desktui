@@ -16,8 +16,6 @@ pub enum VncEncoding {
     CursorPseudo = -239,
     DesktopSizePseudo = -223,
     LastRectPseudo = -224,
-    /// The client can cope with the framebuffer changing size, and can ask for a
-    /// size of its own with `SetDesktopSize`.
     ExtendedDesktopSizePseudo = -308,
     /// The server reports the state of the lock keys, so the client can tell when
     /// its own caps lock disagrees with the remote one.
@@ -35,6 +33,43 @@ pub enum VncEncoding {
     ///
     /// 0xc0a1e5ce, which is negative as an `i32` like every other pseudo-encoding.
     ExtendedClipboardPseudo = -1_063_131_698,
+}
+
+impl From<u32> for VncEncoding {
+    fn from(num: u32) -> Self {
+        Self::from_wire(num).unwrap_or(Self::Raw)
+    }
+}
+
+impl VncEncoding {
+    pub(crate) fn from_wire(num: u32) -> Result<Self, VncError> {
+        match num as i32 {
+            0 => Ok(Self::Raw),
+            1 => Ok(Self::CopyRect),
+            7 => Ok(Self::Tight),
+            16 => Ok(Self::Zrle),
+            -239 => Ok(Self::CursorPseudo),
+            -223 => Ok(Self::DesktopSizePseudo),
+            -224 => Ok(Self::LastRectPseudo),
+            -308 => Ok(Self::ExtendedDesktopSizePseudo),
+            -261 => Ok(Self::QemuLedStatePseudo),
+            -312 => Ok(Self::FencePseudo),
+            -313 => Ok(Self::ContinuousUpdatesPseudo),
+            -1_063_131_698 => Ok(Self::ExtendedClipboardPseudo),
+            // Named rather than `InvalidImageData`: there is no way to skip a
+            // rectangle in an encoding we do not know, so this ends the session and
+            // the message is all the user gets.
+            other => Err(VncError::General(format!(
+                "server used encoding {other}, which this client does not implement"
+            ))),
+        }
+    }
+}
+
+impl From<VncEncoding> for u32 {
+    fn from(e: VncEncoding) -> Self {
+        e as u32
+    }
 }
 
 /// Encoding numbers for the quality and compression hints.
@@ -79,47 +114,6 @@ mod hint_tests {
     }
 }
 
-/// An encoding the server used that this client did not ask for.
-///
-/// Servers do occasionally send rectangles a client never requested, and there
-/// is no way to skip one safely: without knowing its length the stream cannot be
-/// resynchronised. So this is reported rather than guessed at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnknownEncoding(pub i32);
-
-impl TryFrom<u32> for VncEncoding {
-    type Error = UnknownEncoding;
-
-    fn try_from(num: u32) -> Result<Self, UnknownEncoding> {
-        // A match rather than a transmute: upstream reinterpreted arbitrary
-        // network integers as this enum, which is undefined behaviour for any
-        // value that is not a valid discriminant. Falling back to `Raw` would be
-        // just as bad in practice, since it would read a rectangle's worth of
-        // pixels out of a stream that holds something else.
-        match num as i32 {
-            0 => Ok(VncEncoding::Raw),
-            1 => Ok(VncEncoding::CopyRect),
-            7 => Ok(VncEncoding::Tight),
-            16 => Ok(VncEncoding::Zrle),
-            -239 => Ok(VncEncoding::CursorPseudo),
-            -223 => Ok(VncEncoding::DesktopSizePseudo),
-            -224 => Ok(VncEncoding::LastRectPseudo),
-            -308 => Ok(VncEncoding::ExtendedDesktopSizePseudo),
-            -261 => Ok(VncEncoding::QemuLedStatePseudo),
-            -312 => Ok(VncEncoding::FencePseudo),
-            -313 => Ok(VncEncoding::ContinuousUpdatesPseudo),
-            -1_063_131_698 => Ok(VncEncoding::ExtendedClipboardPseudo),
-            other => Err(UnknownEncoding(other)),
-        }
-    }
-}
-
-impl From<VncEncoding> for u32 {
-    fn from(e: VncEncoding) -> Self {
-        e as u32
-    }
-}
-
 /// All supported vnc versions
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Eq)]
@@ -156,13 +150,15 @@ impl From<VncVersion> for &[u8; 12] {
 }
 
 impl VncVersion {
-    pub(crate) async fn read<S>(reader: &mut S) -> Result<Self, VncError>
+    /// Read the server's 12-byte version string, returning both the parsed
+    /// version and the raw bytes (some servers report non-standard versions).
+    pub(crate) async fn read<S>(reader: &mut S) -> Result<(Self, [u8; 12]), VncError>
     where
         S: AsyncRead + Unpin,
     {
         let mut buffer = [0_u8; 12];
         reader.read_exact(&mut buffer).await?;
-        Ok(buffer.into())
+        Ok((VncVersion::from(buffer), buffer))
     }
 
     pub(crate) async fn write<S>(self, writer: &mut S) -> Result<(), VncError>
@@ -263,8 +259,8 @@ impl TryFrom<[u8; 16]> for PixelFormat {
             return Err(VncError::WrongPixelFormat);
         }
         let depth = pf[1];
-        let big_endian_flag = pf[2];
-        let true_color_flag = pf[3];
+        let big_endian_flag = u8::from(pf[2] != 0);
+        let true_color_flag = u8::from(pf[3] != 0);
         let red_max = u16::from_be_bytes(pf[4..6].try_into().unwrap());
         let green_max = u16::from_be_bytes(pf[6..8].try_into().unwrap());
         let blue_max = u16::from_be_bytes(pf[8..10].try_into().unwrap());
@@ -274,7 +270,7 @@ impl TryFrom<[u8; 16]> for PixelFormat {
         let _padding_1 = pf[13];
         let _padding_2 = pf[14];
         let _padding_3 = pf[15];
-        Ok(PixelFormat {
+        let format = PixelFormat {
             bits_per_pixel,
             depth,
             big_endian_flag,
@@ -288,7 +284,9 @@ impl TryFrom<[u8; 16]> for PixelFormat {
             _padding_1,
             _padding_2,
             _padding_3,
-        })
+        };
+        format.validate()?;
+        Ok(format)
     }
 }
 
@@ -315,6 +313,36 @@ impl Default for PixelFormat {
 }
 
 impl PixelFormat {
+    pub(crate) fn validate(&self) -> Result<(), VncError> {
+        if !matches!(self.bits_per_pixel, 8 | 16 | 32)
+            || self.depth == 0
+            || self.depth > self.bits_per_pixel
+            || self.big_endian_flag > 1
+            || self.true_color_flag > 1
+        {
+            return Err(VncError::WrongPixelFormat);
+        }
+        if self.true_color_flag == 1 {
+            let mut mask = 0u64;
+            for (max, shift) in [
+                (self.red_max, self.red_shift),
+                (self.green_max, self.green_shift),
+                (self.blue_max, self.blue_shift),
+            ] {
+                let max = u64::from(max);
+                if max == 0 || max & (max + 1) != 0 || shift >= self.bits_per_pixel {
+                    return Err(VncError::WrongPixelFormat);
+                }
+                let component = max << shift;
+                if component >= (1u64 << self.bits_per_pixel) || component & mask != 0 {
+                    return Err(VncError::WrongPixelFormat);
+                }
+                mask |= component;
+            }
+        }
+        Ok(())
+    }
+
     // (a << 24 | r << 16 || g << 8 | b) in le
     // [b, g, r, a] in network
     pub fn bgra() -> PixelFormat {
@@ -323,6 +351,7 @@ impl PixelFormat {
 
     // (a << 24 | b << 16 | g << 8 | r) in le
     // which is [r, g, b, a] in network
+    #[allow(dead_code)] // upstream API surface; this client always asks for BGRA
     pub fn rgba() -> PixelFormat {
         Self {
             red_shift: 0,
@@ -338,5 +367,68 @@ impl PixelFormat {
         let mut pixel_buffer = [0_u8; 16];
         reader.read_exact(&mut pixel_buffer).await?;
         pixel_buffer.try_into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PixelFormat;
+
+    #[test]
+    fn x11vnc_nonzero_wire_flags_are_normalized() {
+        let bytes = [32, 24, 0, 255, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0];
+        let format = PixelFormat::try_from(bytes).unwrap();
+        assert_eq!(format.true_color_flag, 1);
+        assert_eq!(format.big_endian_flag, 0);
+        assert_eq!(
+            (format.red_shift, format.green_shift, format.blue_shift),
+            (16, 8, 0)
+        );
+        let mut big_endian = bytes;
+        big_endian[2] = 255;
+        assert_eq!(
+            PixelFormat::try_from(big_endian).unwrap().big_endian_flag,
+            1
+        );
+        let mut invalid_shift = bytes;
+        invalid_shift[10] = 32;
+        assert!(PixelFormat::try_from(invalid_shift).is_err());
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    #[test]
+    fn true_color_masks_fit_without_overlap() {
+        let mut format = PixelFormat::rgba();
+        for shift in [8, 32, 255] {
+            format.red_shift = shift;
+            assert!(format.validate().is_err());
+        }
+        format = PixelFormat::rgba();
+        for max in [0, 254, u16::MAX] {
+            format.red_max = max;
+            assert!(format.validate().is_err());
+        }
+        format = PixelFormat::rgba();
+        format.bits_per_pixel = 16;
+        format.depth = 16;
+        format.red_max = 31;
+        format.green_max = 63;
+        format.blue_max = 31;
+        format.red_shift = 11;
+        format.green_shift = 5;
+        format.blue_shift = 0;
+        assert!(format.validate().is_ok());
+        format.bits_per_pixel = 8;
+        format.depth = 8;
+        format.red_max = 7;
+        format.green_max = 7;
+        format.blue_max = 3;
+        format.red_shift = 5;
+        format.green_shift = 2;
+        assert!(format.validate().is_ok());
     }
 }

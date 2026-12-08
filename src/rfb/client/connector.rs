@@ -31,15 +31,16 @@ where
             match self {
                 VncState::Handshake(mut connector) => {
                     // Read the rfbversion informed by the server
-                    let rfbversion = VncVersion::read(&mut connector.stream).await?;
+                    let (server_version, _raw_version) =
+                        VncVersion::read(&mut connector.stream).await?;
                     trace!(
                         "Our version {:?}, server version {:?}",
-                        connector.rfb_version, rfbversion
+                        connector.rfb_version, server_version
                     );
-                    let rfbversion = if connector.rfb_version < rfbversion {
+                    let rfbversion = if connector.rfb_version < server_version {
                         connector.rfb_version
                     } else {
-                        rfbversion
+                        server_version
                     };
 
                     // Record the negotiated rfbversion
@@ -52,7 +53,9 @@ where
                     let security_types =
                         SecurityType::read(&mut connector.stream, &connector.rfb_version).await?;
 
-                    assert!(!security_types.is_empty());
+                    if security_types.is_empty() {
+                        return Err(VncError::ConnectError);
+                    }
 
                     if security_types.contains(&SecurityType::None) {
                         match connector.rfb_version {
@@ -74,8 +77,16 @@ where
                                 info!("No auth needed in vnc3.8");
                                 SecurityType::write(&SecurityType::None, &mut connector.stream)
                                     .await?;
-                                let mut ok = [0; 4];
-                                connector.stream.read_exact(&mut ok).await?;
+                                let result = connector.stream.read_u32().await?.try_into()?;
+                                if let AuthResult::Failed = result {
+                                    return Err(VncError::General(
+                                        crate::rfb::limits::string(
+                                            &mut connector.stream,
+                                            crate::rfb::limits::MAX_NAME,
+                                        )
+                                        .await?,
+                                    ));
+                                }
                             }
                         }
                     } else {
@@ -115,16 +126,19 @@ where
                         auth.write(&mut connector.stream).await?;
                         let result = auth.finish(&mut connector.stream).await?;
                         if let AuthResult::Failed = result {
-                            if let VncVersion::RFB37 = connector.rfb_version {
+                            if connector.rfb_version != VncVersion::RFB38 {
                                 // In VNC Authentication (Section 7.2.2), if the authentication fails,
                                 // the server sends the SecurityResult message, but does not send an
                                 // error message before closing the connection.
                                 return Err(VncError::WrongPassword);
+                            } else {
+                                let err_msg = crate::rfb::limits::string(
+                                    &mut connector.stream,
+                                    crate::rfb::limits::MAX_NAME,
+                                )
+                                .await?;
+                                return Err(VncError::General(err_msg));
                             }
-                            let _ = connector.stream.read_u32().await?;
-                            let mut err_msg = String::new();
-                            connector.stream.read_to_string(&mut err_msg).await?;
-                            return Err(VncError::General(err_msg));
                         }
                     }
                     info!("auth done, client connected");
@@ -343,10 +357,14 @@ where
         if self.encodings.is_empty() {
             return Err(VncError::NoEncoding);
         }
+        if let Some(format) = &self.pixel_format {
+            format.validate()?;
+        }
         Ok(VncState::Handshake(self))
     }
 }
 
+/// Local to this copy: the handshake, by exact bytes, against a scripted server.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,7 +670,7 @@ mod tests {
         inbound.extend_from_slice(&[1, SecurityType::VncAuth as u8]);
         inbound.extend_from_slice(&[0; 16]);
         inbound.extend_from_slice(&1u32.to_be_bytes()); // failed
-        inbound.extend_from_slice(&18u32.to_be_bytes());
+        inbound.extend_from_slice(&17u32.to_be_bytes());
         inbound.extend_from_slice(b"too many attempts");
         let script = Script::new(inbound);
 
@@ -662,7 +680,7 @@ mod tests {
             .map(|_| ());
 
         match result {
-            Err(VncError::General(msg)) => assert!(msg.contains("too many"), "got {msg:?}"),
+            Err(VncError::General(msg)) => assert_eq!(msg, "too many attempts"),
             other => panic!("{other:?}"),
         }
     }
