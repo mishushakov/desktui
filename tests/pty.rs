@@ -568,15 +568,36 @@ fn resizing_with_the_menu_up_leaves_nothing_of_the_old_one() {
     );
     let opened = term.output().len();
 
-    // A drag, as a window manager reports it: several sizes in quick succession, some
-    // smaller and some larger, with the menu up throughout. All of them big enough to hold
-    // the box, so every frame here owes a menu -- a window too small for one is
+    // A drag, as a window manager reports it: several sizes in succession, some smaller
+    // and some larger, with the menu up throughout. All of them big enough to hold the
+    // box, so every frame here owes a menu -- a window too small for one is
     // `menu_fits_or_is_skipped`'s case, not this one.
+    //
+    // Each resize is answered before the next is sent. Sent on a timer instead, two of
+    // them land inside the hundred milliseconds the client lets a burst settle, and it
+    // relayouts once for both -- which is right, and which a loaded runner turned into
+    // two erases for five resizes. Waiting for the erase each one owes keeps them apart,
+    // and makes the count below exact.
+    let mut after = opened;
     for (cols, rows) in [(160u16, 44u16), (196, 48), (170, 46), (190, 50), (200, 50)] {
+        let from = term.output().len();
         term.resize(cols, rows, cols * 8, rows * 17);
-        std::thread::sleep(Duration::from_millis(150));
+        after = term
+            .wait_for_after(from, ERASE_SCREEN, Duration::from_secs(5))
+            .unwrap_or_else(|| {
+                panic!(
+                    "the resize to {cols}x{rows} never erased the screen: {}",
+                    show(&term.output()[opened..])
+                )
+            });
     }
-    std::thread::sleep(Duration::from_millis(600));
+    // And the frame the last erase began has to be over, or what follows reads half of it.
+    assert!(
+        term.wait_for_after(after, END_SYNC, Duration::from_secs(5))
+            .is_some(),
+        "the last relayout never finished: {}",
+        show(&term.output()[opened..])
+    );
 
     // The mechanism, in the stream: a resize erases the screen and says the whole menu
     // again, in the same block. A diff against where the old box used to be would emit
@@ -587,7 +608,7 @@ fn resizing_with_the_menu_up_leaves_nothing_of_the_old_one() {
     let seen = &out[opened..];
     let erases = offsets(seen, ERASE_SCREEN);
     assert!(
-        erases.len() >= 3,
+        erases.len() >= 5,
         "each resize should have erased the screen, got {} for five: {}",
         erases.len(),
         show(seen)

@@ -9,7 +9,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::server::{
     EXTENDED_CLIPBOARD_ENCODING, Extensions, FakeServer, Request, Resize, SPLIT_FIRST,
@@ -43,28 +43,55 @@ fn a_frame_is_never_composed_from_half_an_update() {
     // From the settled session on, not from the first frame. Until the server has granted
     // the size and the client has adopted it, the picture on screen is *meant* to be in
     // pieces: a relayout re-sends what moved, and a frame carrying one tile of the old
-    // letterboxed layout is that, not a torn update. Measuring through the negotiation read
-    // one of those as a tear about one run in ten.
+    // letterboxed layout is that, not a torn update.
     assert_reports_size(&term, EXPECTED_SIZE, Duration::from_secs(10));
     let settled = term.output().len();
-    // A good many stalls' worth, so every tick that wanted to draw inside one has had its
-    // chance. The pacing is off the end of each update, so these run back to back.
-    std::thread::sleep(SPLIT_STALL * 10);
 
     // 1:1 over a desktop resized to the terminal, so a remote pixel is a terminal pixel
     // and the tiles are 128x136 of them: the first rectangle is tile 0,0 and the second
     // spans tiles 2,1 and 2,2.
     let first = tile_id(SPLIT_FIRST);
     let second = [tile_id(SPLIT_SECOND), tile_id((SPLIT_SECOND.0, 320))];
-    let out = term.output();
-    let (mut whole, mut half) = (0, 0);
-    let mut torn = Vec::new();
-    for block in blocks(&out[settled..]) {
+    let carries = |block: &[u8]| {
         let drew_first = contains(block, transmit(first).as_bytes());
         let drew_second = second
             .iter()
             .any(|id| contains(block, transmit(*id).as_bytes()));
-        match (drew_first, drew_second) {
+        (drew_first, drew_second)
+    };
+
+    // Enough whole updates to judge by, waited for rather than slept for: a loaded machine
+    // delivers them later, not fewer. The first of them is also where the measurement
+    // starts. The size is reported at the top of the frame that relayouts for it, and that
+    // relayout re-sends what moved one tile at a time, so the frames right after `settled`
+    // can carry one tile of the old picture legitimately -- which read as a tear about one
+    // run in ten. Once a whole update has landed on the new layout, no frame after it has
+    // that excuse: the stall between halves is far longer than a tick, and a whole update
+    // needs both.
+    let began = Instant::now();
+    let (out, steady) = loop {
+        let out = term.output();
+        let wholes: Vec<usize> = blocks(&out[settled..])
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| carries(block) == (true, true))
+            .map(|(i, _)| i)
+            .collect();
+        if wholes.len() >= 5 {
+            let steady = wholes[0];
+            break (out, steady);
+        }
+        assert!(
+            began.elapsed() < SPLIT_STALL * 200,
+            "fewer than five whole updates in two hundred stalls' time: {}",
+            tail(&out)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let (mut whole, mut half) = (0, 0);
+    let mut torn = Vec::new();
+    for block in blocks(&out[settled..]).into_iter().skip(steady + 1) {
+        match carries(block) {
             (true, true) => whole += 1,
             (true, false) | (false, true) => {
                 half += 1;
