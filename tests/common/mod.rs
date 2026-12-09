@@ -459,14 +459,23 @@ pub fn frame_containing<'a>(out: &'a [u8], needle: &[u8]) -> Option<&'a [u8]> {
 #[track_caller]
 pub fn assert_a_relayout_never_blanks_the_screen(term: &FakeTerm, before: usize) {
     // A frame is written in one go, but a snapshot can still catch one mid-write, so
-    // wait for a block carrying tiles to be there in full.
+    // wait for a block carrying tiles to be there in full -- and for every erase to have
+    // its block closed behind it. The second matters because of how callers get here:
+    // on seeing the new size in the status line, which a frame writes at its top, ahead
+    // of the tiles that put the picture back. Read at that moment, the block that erased
+    // has not drawn anything back *yet*, and the claim below misreads the gap.
     let mut out = term.output();
     for _ in 0..500 {
-        let whole = {
+        let settled = {
             let seen = &out[before..];
-            find(seen, session::DREW).is_some_and(|drew| find(&seen[drew..], END_SYNC).is_some())
+            let whole = find(seen, session::DREW)
+                .is_some_and(|drew| find(&seen[drew..], END_SYNC).is_some());
+            let closed = offsets(seen, ERASE_SCREEN)
+                .into_iter()
+                .all(|at| find(&seen[at..], END_SYNC).is_some());
+            whole && closed
         };
-        if whole {
+        if settled {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
