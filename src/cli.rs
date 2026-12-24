@@ -36,6 +36,16 @@ pub struct Args {
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=9))]
     pub quality: Option<u8>,
 
+    /// Which pixel encoding to ask the server for.
+    ///
+    /// `auto` offers everything this client decodes and leaves the choice to the
+    /// server, which is right over any real network. `raw` sends pixels uncompressed:
+    /// far more bytes, and no time spent compressing them, which on a virtual machine
+    /// on this same computer is the faster trade by an order of magnitude -- a Retina
+    /// macOS guest went from 4 full-screen updates a second under ZRLE to 60.
+    #[arg(long, value_enum, default_value_t = Encoding::Auto)]
+    pub encoding: Encoding,
+
     /// Compression level, 0 (least) to 9 (most).
     ///
     /// Lossless either way; this trades the server's CPU against bandwidth. Unset
@@ -90,6 +100,20 @@ pub struct Args {
     /// anything written to stdout would corrupt the graphics stream.
     #[arg(long, value_name = "PATH")]
     pub log_file: Option<PathBuf>,
+}
+
+/// Which pixel encoding to ask the server for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum Encoding {
+    /// Tight, then ZRLE, then raw: the server picks the best it has.
+    #[default]
+    Auto,
+    /// Tight only, with JPEG when `--quality` is set.
+    Tight,
+    /// ZRLE only: zlib, lossless. What macOS Screen Sharing speaks.
+    Zrle,
+    /// Uncompressed. For a server on this machine or a very fast link.
+    Raw,
 }
 
 /// How the remote framebuffer is mapped onto the terminal's pixel area.

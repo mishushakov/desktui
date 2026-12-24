@@ -242,6 +242,45 @@ fn requests_the_encodings_it_can_actually_decode() {
 }
 
 #[test]
+fn encoding_offers_only_the_one_asked_for() {
+    // A server picks from what it is offered, so the flag only means anything if the
+    // others are left off the list -- offered ZRLE as well, macOS Screen Sharing takes it
+    // and never sends a raw rectangle. CopyRect and Raw stay in every list: one is
+    // cheaper than any encoding, the other the protocol lets a server use unasked.
+    const TIGHT: i32 = 7;
+    const ZRLE: i32 = 16;
+    for (flag, wanted, unwanted) in [
+        ("raw", &[][..], &[TIGHT, ZRLE][..]),
+        ("zrle", &[ZRLE][..], &[TIGHT][..]),
+        ("tight", &[TIGHT][..], &[ZRLE][..]),
+    ] {
+        let (server, mut term) =
+            start_with(Extensions::default(), (640, 480), &["--encoding", flag]);
+        let Some(Request::SetEncodings(encodings)) = server
+            .wait_for(Duration::from_secs(10), |r| {
+                matches!(r, Request::SetEncodings(_))
+            })
+        else {
+            panic!("--encoding {flag}: no encodings were negotiated");
+        };
+        for encoding in wanted.iter().chain(&[1, 0]) {
+            assert!(
+                encodings.contains(encoding),
+                "--encoding {flag} left out {encoding}: {encodings:?}"
+            );
+        }
+        for encoding in unwanted {
+            assert!(
+                !encodings.contains(encoding),
+                "--encoding {flag} still offered {encoding}: {encodings:?}"
+            );
+        }
+        quit(&mut term);
+        term.wait(Duration::from_secs(10));
+    }
+}
+
+#[test]
 fn the_statistics_say_what_the_other_end_is_doing() {
     // Everything else in the bar is this side. A session that crawls because the server is
     // re-encoding a whole screen looks exactly like one that crawls because we are, and

@@ -86,6 +86,7 @@ fn run(args: &Args) -> Result<()> {
             local_cursor: !args.view_only,
             clipboard: !args.no_clipboard,
             push: !args.no_push,
+            encoding: args.encoding,
         },
     );
     runtime.block_on(session::run(args, &caps, &guard, &mut vnc))

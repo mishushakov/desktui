@@ -37,7 +37,9 @@ server CPU against bandwidth, and `--fps` caps the frame rate. The defaults are
 lossless at 60 fps; turn quality down only when the link cannot afford it — a screen
 that changes wholesale, like a page being scrolled, is where lossless gets expensive,
 and it is the server paying. `--no-push` goes further and takes the pace back from the
-server; see below.
+server; see below. For a virtual machine on the same computer, `--encoding raw` skips
+compression altogether: far more bytes, none of them waiting on the server to squeeze
+them. A Retina macOS guest went from 4 full-screen updates a second under ZRLE to 60.
 
 **Your keys reach the remote, not the terminal.** Everything is passed through,
 including `Ctrl+C`. Local commands live behind `Ctrl+A`, which `--prefix` moves when it
