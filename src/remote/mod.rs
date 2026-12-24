@@ -154,7 +154,10 @@ pub enum Update {
     ///
     /// This is what lets the session pace requests instead of firing them on a
     /// timer, and where it measures the round trip when it is the one asking.
-    FrameEnd,
+    ///
+    /// `took` is how long the update took to arrive, from its first byte to its last,
+    /// measured as it arrived rather than when the session got round to it.
+    FrameEnd { took: std::time::Duration },
     /// The desktop layout. Receiving one at all means resizing can be asked for.
     Layout(ScreenLayout),
     /// A new pointer shape. `bgra` is `size.0 * size.1` pixels.

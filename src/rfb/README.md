@@ -57,7 +57,8 @@ Extensions upstream does not have:
 
 1. **`VncEvent::FramebufferUpdateEnd`**, emitted after the last rectangle of every
    update, so a client can keep exactly one request in flight instead of asking on a
-   timer. One variant and one line in the read loop.
+   timer, and timed from the update's header so a client can tell the server's delivery
+   from its own drawing. One variant and two lines in the read loop.
 2. **ContinuousUpdates and Fence** (-313, -312): `EnableContinuousUpdates` and `Fence`
    client messages, `EndOfContinuousUpdates` and `ServerFence` server messages with
    the 64-byte payload cap, and events for both.
