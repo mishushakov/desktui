@@ -478,6 +478,7 @@ where
         trace!("Server message got: {:?}", server_msg);
         match server_msg {
             ServerMsg::FramebufferUpdate(rect_num) => {
+                let arrived = std::time::Instant::now();
                 for _ in 0..rect_num {
                     let rect = ImageRect::read(stream).await?;
                     // An encoding we never asked for cannot be skipped: without
@@ -594,7 +595,10 @@ where
                 }
                 // Tell the caller the update is complete, so it can ask for the
                 // next one instead of guessing on a timer.
-                output_func(VncEvent::FramebufferUpdateEnd).await?;
+                output_func(VncEvent::FramebufferUpdateEnd {
+                    took: arrived.elapsed(),
+                })
+                .await?;
             }
             // SetColorMapEntries,
             ServerMsg::Bell => {
@@ -759,7 +763,7 @@ mod tests {
             }
             other => panic!("expected a raw image, got {other:?}"),
         }
-        assert!(matches!(events[1], VncEvent::FramebufferUpdateEnd));
+        assert!(matches!(events[1], VncEvent::FramebufferUpdateEnd { .. }));
     }
 
     #[tokio::test]
@@ -775,13 +779,13 @@ mod tests {
         assert_eq!(
             events
                 .iter()
-                .filter(|e| matches!(e, VncEvent::FramebufferUpdateEnd))
+                .filter(|e| matches!(e, VncEvent::FramebufferUpdateEnd { .. }))
                 .count(),
             1
         );
         assert!(matches!(
             events.last(),
-            Some(VncEvent::FramebufferUpdateEnd)
+            Some(VncEvent::FramebufferUpdateEnd { .. })
         ));
     }
 
@@ -810,7 +814,7 @@ mod tests {
             }
             other => panic!("expected a desktop layout, got {other:?}"),
         }
-        assert!(matches!(events[1], VncEvent::FramebufferUpdateEnd));
+        assert!(matches!(events[1], VncEvent::FramebufferUpdateEnd { .. }));
     }
 
     #[tokio::test]
@@ -911,7 +915,7 @@ mod tests {
                 if (rect.x, rect.y) == (159, 99) && data == &[1, 2, 3, 4]),
             "{events:?}"
         );
-        assert!(matches!(events[2], VncEvent::FramebufferUpdateEnd));
+        assert!(matches!(events[2], VncEvent::FramebufferUpdateEnd { .. }));
         assert_eq!(screen, (160, 100));
     }
 

@@ -349,8 +349,9 @@ fn the_statistics_say_what_the_other_end_is_doing() {
         "expected about {expected:.0} updates a second from a {SPLIT_STALL:?} stall, bar \
          said {rate}: {bar:?}"
     );
-    // Measured from the first rectangle *arriving*, where the server's stall starts before
-    // it writes one, so this reads a few milliseconds under the stall rather than over it.
+    // Timed by the decoder, from the update's header to its last rectangle, so the stall
+    // is all inside it. It used to be timed by the session, from when it got round to the
+    // first rectangle, and on a busy macOS runner that was late enough to read 70ms here.
     assert!(
         delivery + 20 >= SPLIT_STALL.as_millis() as u32,
         "an update split across a {SPLIT_STALL:?} stall cannot have been delivered in \

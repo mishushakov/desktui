@@ -99,7 +99,12 @@ pub enum VncEvent {
     /// This is what lets a client pace requests instead of firing them on a
     /// timer: ask for the next update here, and never have more than one
     /// outstanding.
-    FramebufferUpdateEnd,
+    ///
+    /// `took` runs from the update's header arriving to its last rectangle having been
+    /// read, timed here rather than by whoever receives this: a client busy drawing the
+    /// previous update gets to the first rectangle late, and timing from then reads the
+    /// update as quicker than it was.
+    FramebufferUpdateEnd { took: std::time::Duration },
     /// What the server will accept on the extended clipboard.
     ///
     /// A server must send this in answer to a `SetEncodings` naming the

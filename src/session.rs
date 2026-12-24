@@ -466,7 +466,7 @@ impl<B: Backend> Session<B> {
             }
             Update::Resolution(screen) => self.on_remote_size(screen, None).await?,
             Update::Layout(layout) => self.on_layout(layout).await?,
-            Update::FrameEnd => {
+            Update::FrameEnd { took } => {
                 // Only meaningful when this frame answers a request of ours. With
                 // frames arriving unbidden there is no pair, and the latency probe
                 // measures it instead.
@@ -498,8 +498,13 @@ impl<B: Backend> Session<B> {
                 // What the other end just took to deliver one picture, before drawing it:
                 // the delivery is the server's, the frame that follows is ours, and telling
                 // them apart is the whole point of measuring here.
-                if let Some(at) = self.update_started.take() {
-                    self.delivery = Some(at.elapsed());
+                //
+                // The time is the decoder's, not `update_started`: that is when this loop got
+                // to the first rectangle, which while it was drawing the last update can be
+                // well after the rectangle arrived -- and a delivery measured from then
+                // reads short by however long the drawing took.
+                if self.update_started.take().is_some() {
+                    self.delivery = Some(took);
                     self.last_update_pixels = std::mem::take(&mut self.update_pixels);
                     self.updates.tick();
                 }

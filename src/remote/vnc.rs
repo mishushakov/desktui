@@ -301,7 +301,7 @@ impl State {
                 }
                 Some(Update::Layout(update.into()))
             }
-            VncEvent::FramebufferUpdateEnd => Some(Update::FrameEnd),
+            VncEvent::FramebufferUpdateEnd { took } => Some(Update::FrameEnd { took }),
             VncEvent::SetCursor(rect, pixels) => Some(Update::Cursor {
                 size: (rect.width, rect.height),
                 // The rectangle's x and y are the hotspot rather than a position,
