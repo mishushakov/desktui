@@ -901,12 +901,22 @@ impl Renderer {
                 // scale, or the region would land a fraction of a pixel off the rest.
                 let per_x = f64::from(self.layout.src.w) / f64::from(self.layout.dst_w);
                 let per_y = f64::from(self.layout.src.h) / f64::from(self.layout.dst_h);
-                let crop = (
-                    f64::from(self.layout.src.x) + f64::from(region.x) * per_x,
-                    f64::from(self.layout.src.y) + f64::from(region.y) * per_y,
-                    f64::from(region.w) * per_x,
-                    f64::from(region.h) * per_y,
-                );
+                //
+                // Worked out edge by edge and clamped to the source, because the product
+                // is not exact: the full width of a 3296-pixel desktop shown in 1334 came
+                // to 3296.0000000000005, the resampler refuses a crop that leaves the
+                // image by any amount, and a refused crop skips every tile in the frame --
+                // for as long as the damage that reached the edge stays owed.
+                let (src_x, src_y) = (f64::from(self.layout.src.x), f64::from(self.layout.src.y));
+                let right = (src_x + f64::from(region.right()) * per_x)
+                    .min(f64::from(self.layout.src.right()))
+                    .min(f64::from(fb.width()));
+                let bottom = (src_y + f64::from(region.bottom()) * per_y)
+                    .min(f64::from(self.layout.src.bottom()))
+                    .min(f64::from(fb.height()));
+                let left = src_x + f64::from(region.x) * per_x;
+                let top = src_y + f64::from(region.y) * per_y;
+                let crop = (left, top, right - left, bottom - top);
                 if let Err(err) =
                     self.scaler
                         .resize_region(fb, crop, &mut self.scaled, region, filter)
@@ -1270,6 +1280,33 @@ mod tests {
             Renderer::new(layout, false, Transfer::Direct),
             Framebuffer::new(w, h),
         )
+    }
+
+    #[test]
+    fn a_scaled_frame_reaching_the_right_edge_is_still_drawn() {
+        // A Retina macOS guest in a 200x50 Ghostty: 3296 pixels across shown in 1334,
+        // where the crop for the whole width multiplies out to 3296.0000000000005. The
+        // resampler refused that, and the refusal dropped every tile of the frame.
+        let m = ghostty();
+        let l = Layout::compute(&m, ScaleMode::Fit, 3296, 2058, (0, 0));
+        assert_eq!((l.dst_w, l.dst_h), (1334, 833));
+        let mut r = Renderer::new(l, false, Transfer::Direct);
+        let fb = Framebuffer::new(3296, 2058);
+        let mut out = Vec::new();
+
+        let whole = r.compose(&fb, &mut out);
+        r.commit();
+        assert_eq!(
+            whole.tiles,
+            r.grid.len(),
+            "the first frame is the whole picture"
+        );
+
+        // And damage in the top right corner alone, where a menu bar keeps its clock.
+        r.mark(Rect::new(3200, 0, 96, 40));
+        out.clear();
+        let corner = r.compose(&fb, &mut out);
+        assert!(corner.tiles > 0, "the corner was owed and nothing was sent");
     }
 
     #[test]
