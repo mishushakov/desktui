@@ -18,7 +18,9 @@ base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
 crossterm = { version = "0.29", features = ["event-stream", "bracketed-paste"] }
 fast_image_resize = "6.1"
-flate2 = "1.1"
+# zlib-rs rather than the default miniz_oxide: inflating a full-screen ZRLE update from
+# a Retina macOS desktop, 9MB into 20MB, took 72ms with the one and 55ms with the other.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures = "0.3"
 libc = "0.2"
 # Widgets and layout only. No backend: the menu renders into a buffer of its own
@@ -43,7 +45,7 @@ zune-jpeg = "0.5"
 # The perf test drives the same pipeline stages the renderer uses.
 [dev-dependencies]
 base64 = "0.23"
-flate2 = "1.1"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 
 [profile.release]
 opt-level = 3

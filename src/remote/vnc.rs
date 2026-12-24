@@ -49,6 +49,30 @@ pub struct Options {
     /// whether or not there is time to draw it. Turning it off puts the pace back in the
     /// client's hands, at a round trip per frame.
     pub push: bool,
+    /// Which pixel encodings to offer.
+    pub encoding: crate::cli::Encoding,
+}
+
+impl Options {
+    /// The pixel encodings to offer, in preference order.
+    ///
+    /// CopyRect goes with every choice: it moves pixels the client already holds, so it
+    /// is cheaper than any of them. Raw goes with every choice too, because the protocol
+    /// lets a server use it whether or not it was asked.
+    fn pixel_encodings(&self) -> &'static [VncEncoding] {
+        use crate::cli::Encoding;
+        match self.encoding {
+            Encoding::Auto => &[
+                VncEncoding::Tight,
+                VncEncoding::Zrle,
+                VncEncoding::CopyRect,
+                VncEncoding::Raw,
+            ],
+            Encoding::Tight => &[VncEncoding::Tight, VncEncoding::CopyRect, VncEncoding::Raw],
+            Encoding::Zrle => &[VncEncoding::Zrle, VncEncoding::CopyRect, VncEncoding::Raw],
+            Encoding::Raw => &[VncEncoding::CopyRect, VncEncoding::Raw],
+        }
+    }
 }
 
 /// An RFB server, and what it takes to connect to it.
@@ -108,13 +132,10 @@ impl Vnc {
         let password = self.password.clone();
         VncConnector::new(stream)
             .set_auth_method(async move { password.ok_or(VncError::NoPassword) })
-            // Order is preference order. Tight first: it is what every modern server
-            // does best, and its JPEG rectangles are the cheapest way to move a busy
-            // screen.
-            .add_encoding(VncEncoding::Tight)
-            .add_encoding(VncEncoding::Zrle)
-            .add_encoding(VncEncoding::CopyRect)
-            .add_encoding(VncEncoding::Raw)
+            // Order is preference order. Tight first unless told otherwise: it is what
+            // every modern server does best, and its JPEG rectangles are the cheapest way
+            // to move a busy screen.
+            .add_encodings(self.opts.pixel_encodings())
             .add_encoding(VncEncoding::ExtendedDesktopSizePseudo)
             .add_encoding(VncEncoding::DesktopSizePseudo)
             .add_encoding(VncEncoding::LastRectPseudo)
